@@ -23,7 +23,19 @@ INJECTION_POINTS = [
     "useragent",   # User-Agent header
     "cookie",      # Cookie value
     "path",        # appended to URL path
+    # --- API-shaped injection points ---
+    "json_nested", # deeply-nested JSON {data:{attributes:{param: PAYLOAD}}}
+    "json_array",  # JSON array value {param: [PAYLOAD]}
+    "json_key",    # PAYLOAD as a JSON *key* {PAYLOAD: "x"}
+    "xml_body",    # application/xml body with PAYLOAD in an element
+    "soap_body",   # SOAP envelope (text/xml) with PAYLOAD in an element
+    "graphql",     # GraphQL POST, PAYLOAD inside a query argument
+    "multipart",   # multipart/form-data field value
 ]
+
+# Injection points that represent API traffic (used by --api convenience flag).
+API_POINTS = ["body_json", "json_nested", "json_array", "json_key",
+              "xml_body", "soap_body", "graphql", "multipart"]
 
 
 @dataclass
@@ -74,6 +86,41 @@ def build_request(
     elif point == "path":
         new_path = parts.path.rstrip("/") + "/" + payload
         url = urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+    # --- API-shaped points ---
+    elif point == "json_nested":
+        method = "POST" if method == "GET" else method
+        json_body = {"data": {"attributes": {param: payload}}}
+    elif point == "json_array":
+        method = "POST" if method == "GET" else method
+        json_body = {param: [payload]}
+    elif point == "json_key":
+        method = "POST" if method == "GET" else method
+        json_body = {payload: "x"}
+    elif point == "xml_body":
+        method = "POST" if method == "GET" else method
+        content = ('<?xml version="1.0" encoding="UTF-8"?>'
+                   f"<root><{param}>{payload}</{param}></root>").encode("utf-8")
+        headers.setdefault("Content-Type", "application/xml")
+    elif point == "soap_body":
+        method = "POST" if method == "GET" else method
+        content = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">'
+            f"<soap:Body><{param}>{payload}</{param}></soap:Body></soap:Envelope>"
+        ).encode("utf-8")
+        headers.setdefault("Content-Type", "text/xml; charset=utf-8")
+        headers.setdefault("SOAPAction", '""')
+    elif point == "graphql":
+        method = "POST" if method == "GET" else method
+        # Inject into a query argument; escape quotes/backslashes for GraphQL.
+        esc = payload.replace("\\", "\\\\").replace('"', '\\"')
+        json_body = {"query": f'{{ {param}(input: "{esc}") {{ __typename }} }}',
+                     "variables": {}}
+    elif point == "multipart":
+        method = "POST" if method == "GET" else method
+        # files= makes httpx send multipart/form-data
+        return {"method": method, "url": url, "headers": headers,
+                "files": {param: (None, payload)}}
     else:
         raise ValueError(f"unknown injection point: {point!r}")
 

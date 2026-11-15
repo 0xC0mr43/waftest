@@ -30,9 +30,17 @@ def curl_repro(
     if "json" in req:
         parts += ["-H", "Content-Type: application/json",
                   "--data", shlex.quote(json.dumps(req["json"]))]
+    elif "content" in req:
+        body = req["content"]
+        if isinstance(body, bytes):
+            body = body.decode("utf-8", "replace")
+        parts += ["--data", shlex.quote(body)]
     elif "data" in req:
         body = "&".join(f"{k}={v}" for k, v in req["data"].items())
         parts += ["--data", shlex.quote(body)]
+    elif "files" in req:
+        for k, (fname, val) in req["files"].items():
+            parts += ["--form", shlex.quote(f"{k}={val}")]
     parts.append(shlex.quote(req["url"]))
     return " ".join(parts)
 

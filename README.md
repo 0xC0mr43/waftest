@@ -1,5 +1,7 @@
 # waftest
 
+> **made by 0xC0mr4d3**
+
 A powerful, portable CLI for **authorized** WAF (Web Application Firewall) QA
 testing. It answers one question for any project you own or are permitted to
 test: *can an attacker get a malicious payload past your WAF — and if so, with
@@ -23,7 +25,8 @@ copy-pasteable `curl` to reproduce it, so your team can fix the rule.
 | Auto-learns target's block signature | ✅ | manual | — | ❌ | ❌ |
 | Efficacy scoring (grade A–F) | ✅ | ✅ | ❌ | ❌ | ❌ |
 | **Mutation-chain bypass discovery** | ✅ | ❌ | ❌ | partial | SQLi-only |
-| Many injection points | ✅ (7) | ✅ | — | few | query/body |
+| Many injection points | ✅ (14, incl. API) | ✅ | — | few | query/body |
+| API testing (JSON/XML/SOAP/GraphQL/multipart) | ✅ | partial | ❌ | ❌ | ❌ |
 | Per-finding curl repro | ✅ | ❌ | — | ❌ | ❌ |
 | JSON / HTML report | ✅ | ✅ | ❌ | ❌ | ❌ |
 | CI gating (`--fail-on-bypass`) | ✅ | partial | ❌ | ❌ | ❌ |
@@ -94,10 +97,19 @@ waftest bypass --target http://127.0.0.1:8080/search --authorize --limit 10
 4. **Report** — console summary + optional JSON/HTML, each finding with a curl.
 
 **Building blocks** (`waftest list` prints the live set):
-- **Categories:** xss, sqli, rce, lfi, xxe, ssti, crlf, nosqli, traversal, ssrf, benign (~600 payloads).
+- **Categories (17, ~3,600 payloads):** xss, sqli, rce, lfi, traversal, xxe,
+  ssti, ssrf, nosqli, crlf, ldapi, xpath, redirect, graphql, headerinj — plus a
+  `benign` false-positive set and a `bot` scanner/automation User-Agent set.
+  Drawn from PayloadsAllTheThings, SecLists, OWASP, sqlmap, FuzzDB and crafted
+  variants.
 - **Encoders (12):** plain, url, url_double, url_all, base64, base64_flat, html_entity, html_dec, html_hex, unicode_js, unicode_css, utf16_overlong_url.
-- **Transforms (22):** SQL comment/keyword-split, XSS case/comment-split, RCE `${IFS}`/quote-insertion, LFI nested/double-encode traversal, junk padding, case/whitespace tricks, JSON `$`-operator escaping, …
-- **Injection points (7):** query, body_form, body_json, header, useragent, cookie, path.
+- **Transforms (27):** SQL comment/keyword-split, XSS case/comment-split, RCE
+  `${IFS}`/quote-insertion, LFI nested/double-encode traversal, redirect
+  slash/backslash obfuscation, LDAP/XPath quote breakouts, junk padding,
+  case/whitespace tricks, JSON `$`-operator escaping, …
+- **Injection points (14):** query, body_form, body_json, header, useragent,
+  cookie, path, **json_nested, json_array, json_key, xml_body, soap_body,
+  graphql, multipart** (the last seven are API-shaped; use `--api`).
 
 ## Key options (`bypass`)
 
@@ -105,6 +117,8 @@ waftest bypass --target http://127.0.0.1:8080/search --authorize --limit 10
 |---|---|
 | `--category` | Payload set (repeatable; `all` for everything). |
 | `--points` | Comma list of injection points. |
+| `--api` | Test the 8 API-shaped points (JSON/nested/array/key/XML/SOAP/GraphQL/multipart). |
+| `--bot` | Test bot/automation blocking (category=bot, point=useragent). |
 | `--param` | Parameter/field name to inject into. |
 | `--depth` | Max transforms combined per chain (0–3; 2 is the sweet spot). |
 | `--encoders` | Restrict encoders (default: curated set). |
@@ -115,6 +129,67 @@ waftest bypass --target http://127.0.0.1:8080/search --authorize --limit 10
 | `--block-status` / `--block-regex` | Manual block signature (skip calibration). |
 | `--fail-on-bypass` | Exit non-zero if any bypass found (CI gating). |
 | `--authorize` | Acknowledge authorization (skips the prompt). |
+
+## Testing APIs (REST / GraphQL / SOAP)
+
+Modern traffic is mostly APIs, and WAFs frequently inspect a URL query or a flat
+form body but **miss payloads buried in API-shaped requests** — nested JSON, JSON
+arrays, a payload used as a JSON *key*, XML/SOAP elements, GraphQL arguments, or
+multipart fields. waftest tests all of these.
+
+Use `--api` on `bypass`, `score`, or `scan` to switch from web points to the
+full API battery, or name them explicitly with `--points`:
+
+```bash
+# Hunt bypasses across every API-shaped injection point
+waftest bypass --target https://api.example.com/v1/users --param name --api --authorize
+
+# Grade an API endpoint's WAF, JSON body only
+waftest score --target https://api.example.com/graphql --param search \
+    --points graphql,json_nested --authorize
+
+# One pass over a REST endpoint accepting JSON
+waftest scan --target https://api.example.com/v1/search --param q --api \
+    --method POST --authorize --html api-scan.html
+```
+
+**API injection points** (`--points`): `body_json`, `json_nested`
+(`{data:{attributes:{param:…}}}`), `json_array` (`{param:[…]}`), `json_key`
+(payload as the JSON key), `xml_body`, `soap_body`, `graphql` (payload inside a
+query argument), `multipart`.
+
+**How to test an API in practice**
+1. Point `--target` at the real API endpoint and `--param` at the field name the
+   API expects (`name`, `email`, `q`, `filter`…).
+2. Set `--method POST` (or PUT/PATCH) to match the route; API points auto-switch
+   to POST anyway.
+3. Add `--header "Authorization: Bearer <token>"` so requests reach past auth and
+   actually hit the WAF-protected logic (use a test token).
+4. Run with `--api` to spray every body shape, then read which shape slipped a
+   payload through in the report's `curl` repro.
+5. For GraphQL, target the `/graphql` endpoint and use `--points graphql`; for
+   SOAP services use `--points soap_body` and set the right `--param` element.
+
+## Testing bot / automation blocking
+
+Bot management is a separate WAF layer from payload inspection: it flags the
+*client* (scanner, scraper, HTTP library, headless browser) rather than the
+content. `--bot` tests it by sending 74 known scanner/bot User-Agents (sqlmap,
+nikto, nuclei, curl, python-requests, HeadlessChrome, Scrapy…) through the
+`useragent` point.
+
+```bash
+# What % of known bots does the WAF block? (higher = better bot management)
+waftest score --target https://app.example.com/ --bot --authorize
+
+# Which bot User-Agents slip through?
+waftest bypass --target https://app.example.com/ --bot --authorize --html bot.html
+```
+
+Rate-based bot defense can be probed by running at high concurrency and watching
+for `429`/`503`: `--workers 50 --rate-delay 0`. (JS challenges / CAPTCHA /
+TLS-fingerprint defenses need a real browser and are out of scope for an HTTP
+CLI.)
 
 ## Safety & scope
 

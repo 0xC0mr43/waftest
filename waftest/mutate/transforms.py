@@ -196,5 +196,39 @@ def t_json_unicode(s: str) -> str:
     return s.replace("$", "\\u0024")
 
 
+# --------------------------------------------------------------------------
+# Open redirect
+# --------------------------------------------------------------------------
+@transform("redirect_backslash", "redirect")
+def t_redirect_backslash(s: str) -> str:
+    """Swap forward slashes for backslashes — browsers normalise, WAFs may not."""
+    return s.replace("/", "\\")
+
+
+@transform("redirect_triple_slash", "redirect")
+def t_redirect_triple_slash(s: str) -> str:
+    return s.replace("//", "///")
+
+
+@transform("redirect_dot_insert", "redirect")
+def t_redirect_dot(s: str) -> str:
+    """Insert a trailing dot into the host (evil.com -> evil.com.)."""
+    return re.sub(r"(evil\.com)", r"\1.", s)
+
+
+# --------------------------------------------------------------------------
+# LDAP / XPath (quote & operator breakouts)
+# --------------------------------------------------------------------------
+@transform("ldap_wildcard_pad", "ldapi")
+def t_ldap_wildcard(s: str) -> str:
+    return s.replace("*", "*%00").replace(")", ")%20")
+
+
+@transform("xpath_quote_variant", "xpath")
+def t_xpath_quote(s: str) -> str:
+    """Swap single/double quotes — some filters only key on one."""
+    return s.replace("'", '"') if "'" in s else s.replace('"', "'")
+
+
 def mutate_names() -> List[str]:
     return list(TRANSFORMS)

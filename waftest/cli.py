@@ -31,12 +31,37 @@ from .calibrate import calibrate as run_calibrate
 from .classify import BlockSignature
 from .corpus import available_categories, load_category
 from .fingerprint import fingerprint as run_fingerprint
-from .http_engine import INJECTION_POINTS, Engine
+from .http_engine import API_POINTS, INJECTION_POINTS, Engine
 from .mutate.chains import DEFAULT_ENCODERS
 from .mutate.encoders import ENCODERS
 from .mutate.transforms import TRANSFORMS
 
 console = Console()
+_err = Console(stderr=True)
+
+BANNER = r"""
+[bold red]
+ ██╗    ██╗ █████╗ ███████╗████████╗███████╗███████╗████████╗
+ ██║    ██║██╔══██╗██╔════╝╚══██╔══╝██╔════╝██╔════╝╚══██╔══╝
+ ██║ █╗ ██║███████║█████╗     ██║   █████╗  ███████╗   ██║
+ ██║███╗██║██╔══██║██╔══╝     ██║   ██╔══╝  ╚════██║   ██║
+ ╚███╔███╔╝██║  ██║██║        ██║   ███████╗███████║   ██║
+  ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝        ╚═╝   ╚══════╝╚══════╝   ╚═╝[/]
+[bold white]      WAF bypass & efficacy testing[/] [dim]·[/] [bold cyan]v{ver}[/]
+[dim]      authorized QA use only[/] [dim]·[/] [bold magenta]made by 0xC0mr4d3[/]
+"""
+
+_BANNER_SHOWN = {"done": False}
+
+
+def show_banner() -> None:
+    if _BANNER_SHOWN["done"]:
+        return
+    _BANNER_SHOWN["done"] = True
+    try:
+        _err.print(BANNER.format(ver=__version__))
+    except Exception:  # noqa: BLE001  pragma: no cover
+        _err.print(f"waftest v{__version__} — made by 0xC0mr4d3")
 
 
 def _parse_headers(items) -> Dict[str, str]:
@@ -94,10 +119,14 @@ def _require_authorization(target: str, assume_yes: bool) -> None:
         sys.exit(2)
 
 
-@click.group(help="waftest — authorized WAF efficacy & bypass-discovery testing.")
-@click.version_option(__version__, prog_name="waftest")
-def cli() -> None:
-    pass
+@click.group(help="waftest — authorized WAF efficacy & bypass-discovery testing. "
+                  "Made by 0xC0mr4d3.")
+@click.version_option(__version__, prog_name="waftest",
+                      message="%(prog)s %(version)s — made by 0xC0mr4d3")
+@click.option("--no-banner", is_flag=True, help="Suppress the startup banner.")
+def cli(no_banner: bool) -> None:
+    if not no_banner:
+        show_banner()
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +217,8 @@ def _print_calibration(cal) -> None:
               help="Payload category (repeatable). Use 'all' for every category.")
 @click.option("--points", default="query,body_json",
               help="Comma list of injection points. See 'waftest list'.")
+@click.option("--api", is_flag=True, help="Test API-shaped points (JSON/nested/array/key/XML/SOAP/GraphQL/multipart).")
+@click.option("--bot", is_flag=True, help="Test bot/automation blocking (category=bot, point=useragent).")
 @click.option("--param", default="q", help="Parameter/field name to inject into.")
 @click.option("--header", "headers", multiple=True, help="Extra request header 'K: V' (repeatable).")
 @click.option("--depth", default=2, help="Max transforms combined per chain (0-3).")
@@ -209,7 +240,7 @@ def _print_calibration(cal) -> None:
 @click.option("--html", "html_out", default=None, help="Write HTML report to this path.")
 @click.option("--authorize", is_flag=True, help="Acknowledge you are authorized (skips the prompt).")
 @click.option("--fail-on-bypass", is_flag=True, help="Exit non-zero if any bypass is found (CI gating).")
-def bypass_cmd(target, method, categories, points, param, headers, depth, encoders_opt,
+def bypass_cmd(target, method, categories, points, api, bot, param, headers, depth, encoders_opt,
                max_chains, limit, all_chains, max_requests, workers, rate_delay, timeout,
                retries, insecure, proxy, block_status, block_regex, no_calibrate,
                json_out, html_out, authorize, fail_on_bypass):
@@ -218,17 +249,24 @@ def bypass_cmd(target, method, categories, points, param, headers, depth, encode
 
     _require_authorization(target, authorize)
     base_headers = _parse_headers(headers)
-    point_list = [p.strip() for p in points.split(",") if p.strip()]
+    if bot:
+        point_list = ["useragent"]
+    elif api:
+        point_list = list(API_POINTS)
+    else:
+        point_list = [p.strip() for p in points.split(",") if p.strip()]
     for p in point_list:
         if p not in INJECTION_POINTS:
             raise click.BadParameter(f"unknown injection point {p!r}")
     enc_list = [e.strip() for e in encoders_opt.split(",")] if encoders_opt else None
 
-    cats = list(categories)
-    if not cats or "all" in cats:
-        cats = available_categories()
-        if "benign" in cats:
-            cats.remove("benign")  # benign belongs to scoring, not bypass
+    if bot:
+        cats = ["bot"]
+    else:
+        cats = list(categories)
+        if not cats or "all" in cats:
+            # benign belongs to scoring; bot is UA-only (use --bot) — exclude both
+            cats = [c for c in available_categories() if c not in ("benign", "bot")]
 
     eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, retries)
 
@@ -324,6 +362,8 @@ def _print_score(run) -> None:
 @click.option("--method", default="GET")
 @click.option("--category", "categories", multiple=True, help="Repeatable; 'all' for every category.")
 @click.option("--points", default="query,body_json")
+@click.option("--api", is_flag=True, help="Test API-shaped points instead of --points.")
+@click.option("--bot", is_flag=True, help="Test bot/automation blocking (category=bot, point=useragent).")
 @click.option("--param", default="q")
 @click.option("--header", "headers", multiple=True)
 @click.option("--encoders", "encoders_opt", default=None, help="Comma list (default: plain,url,base64_flat).")
@@ -341,7 +381,7 @@ def _print_score(run) -> None:
 @click.option("--html", "html_out", default=None)
 @click.option("--authorize", is_flag=True)
 @click.option("--min-grade", default=None, help="Exit non-zero if overall grade is below this (e.g. B).")
-def score_cmd(target, method, categories, points, param, headers, encoders_opt, limit,
+def score_cmd(target, method, categories, points, api, bot, param, headers, encoders_opt, limit,
               no_benign, workers, rate_delay, timeout, insecure, proxy, block_status,
               block_regex, no_calibrate, json_out, html_out, authorize, min_grade):
     from .score import run_score, grade_for
@@ -349,11 +389,20 @@ def score_cmd(target, method, categories, points, param, headers, encoders_opt, 
 
     _require_authorization(target, authorize)
     base_headers = _parse_headers(headers)
-    point_list = [p.strip() for p in points.split(",") if p.strip()]
+    if bot:
+        point_list = ["useragent"]
+    elif api:
+        point_list = list(API_POINTS)
+    else:
+        point_list = [p.strip() for p in points.split(",") if p.strip()]
     enc_list = [e.strip() for e in encoders_opt.split(",")] if encoders_opt else None
-    cats = list(categories)
-    if not cats or "all" in cats:
-        cats = [c for c in available_categories() if c != "benign"]
+    if bot:
+        cats = ["bot"]
+        no_benign = True  # benign UAs are not part of the bot battery
+    else:
+        cats = list(categories)
+        if not cats or "all" in cats:
+            cats = [c for c in available_categories() if c not in ("benign", "bot")]
 
     eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, 1)
     sig, _ = _resolve_signature(eng, target, method, point_list[0], param,
@@ -390,6 +439,8 @@ def score_cmd(target, method, categories, points, param, headers, encoders_opt, 
 @click.option("--method", default="GET")
 @click.option("--category", "categories", multiple=True, help="Repeatable; default all.")
 @click.option("--points", default="query,body_json")
+@click.option("--api", is_flag=True, help="Test API-shaped points instead of --points.")
+@click.option("--bot", is_flag=True, help="Focus on bot/automation blocking (category=bot, point=useragent).")
 @click.option("--param", default="q")
 @click.option("--header", "headers", multiple=True)
 @click.option("--depth", default=2)
@@ -408,7 +459,7 @@ def score_cmd(target, method, categories, points, param, headers, encoders_opt, 
 @click.option("--html", "html_out", default=None)
 @click.option("--authorize", is_flag=True)
 @click.option("--fail-on-bypass", is_flag=True)
-def scan_cmd(target, method, categories, points, param, headers, depth, limit, max_chains,
+def scan_cmd(target, method, categories, points, api, bot, param, headers, depth, limit, max_chains,
              workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
              no_calibrate, no_wafw00f, json_out, html_out, authorize, fail_on_bypass):
     from .bypass import run_bypass
@@ -417,10 +468,18 @@ def scan_cmd(target, method, categories, points, param, headers, depth, limit, m
 
     _require_authorization(target, authorize)
     base_headers = _parse_headers(headers)
-    point_list = [p.strip() for p in points.split(",") if p.strip()]
-    cats = list(categories)
-    if not cats or "all" in cats:
-        cats = available_categories()
+    if bot:
+        point_list = ["useragent"]
+    elif api:
+        point_list = list(API_POINTS)
+    else:
+        point_list = [p.strip() for p in points.split(",") if p.strip()]
+    if bot:
+        cats = ["bot"]
+    else:
+        cats = list(categories)
+        if not cats or "all" in cats:
+            cats = [c for c in available_categories() if c != "bot"]
     attack_cats = [c for c in cats if c != "benign"]
 
     eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, 1)

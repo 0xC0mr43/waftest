@@ -97,11 +97,12 @@ waftest bypass --target http://127.0.0.1:8080/search --authorize --limit 10
 4. **Report** — console summary + optional JSON/HTML, each finding with a curl.
 
 **Building blocks** (`waftest list` prints the live set):
-- **Categories (17, ~3,600 payloads):** xss, sqli, rce, lfi, traversal, xxe,
-  ssti, ssrf, nosqli, crlf, ldapi, xpath, redirect, graphql, headerinj — plus a
-  `benign` false-positive set and a `bot` scanner/automation User-Agent set.
-  Drawn from PayloadsAllTheThings, SecLists, OWASP, sqlmap, FuzzDB and crafted
-  variants.
+- **Categories (21, ~4,100 payloads):** xss, sqli, rce, lfi, traversal, xxe,
+  ssti, ssrf, nosqli, crlf, ldapi, xpath, redirect, graphql, headerinj, jwt,
+  deserialization, prototype (prototype pollution), smuggling (request
+  smuggling) — plus a `benign` false-positive set and a `bot` scanner/automation
+  agent set. Drawn from PayloadsAllTheThings, SecLists, OWASP, sqlmap, FuzzDB,
+  PortSwigger/HackTricks and crafted variants.
 - **Encoders (12):** plain, url, url_double, url_all, base64, base64_flat, html_entity, html_dec, html_hex, unicode_js, unicode_css, utf16_overlong_url.
 - **Transforms (27):** SQL comment/keyword-split, XSS case/comment-split, RCE
   `${IFS}`/quote-insertion, LFI nested/double-encode traversal, redirect

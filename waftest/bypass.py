@@ -1,0 +1,210 @@
+"""Bypass discovery engine — the core of waftest.
+
+For each base payload that the WAF *blocks*, systematically apply mutation
+chains until one *passes*. Each pass is a finding that names the exact recipe
+and injection point, with a reproducible request, so the WAF owner can patch
+the rule. A base payload that passes un-mutated is an even stronger finding
+(the WAF never caught it at all).
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+from .classify import BlockSignature, Verdict, classify
+from .corpus import load_category
+from .http_engine import Engine, ResponseRecord, build_request
+from .mutate.chains import MutationChain, build_chains
+
+
+@dataclass
+class Finding:
+    category: str
+    payload: str              # base payload
+    point: str                # injection point
+    kind: str                 # "unmutated_pass" | "mutation_bypass"
+    chain: str                # recipe description ("plain" for unmutated)
+    sent: str                 # the actual string placed in the request
+    status: Optional[int]
+    verdict: str
+    body_len: int
+    param: str
+
+    def to_dict(self) -> dict:
+        d = dict(self.__dict__)
+        d["sent"] = self.sent[:300]
+        d["payload"] = self.payload[:300]
+        return d
+
+
+@dataclass
+class CategoryResult:
+    category: str
+    total_payloads: int = 0
+    trials: int = 0                  # payload x injection-point attempts
+    blocked_baseline: int = 0        # trials the WAF blocked raw
+    unmutated_passes: int = 0        # trials that passed raw (missed outright)
+    mutation_bypasses: int = 0       # blocked trials defeated by a mutation
+    unresolved: int = 0              # trials with no clear verdict
+    requests_sent: int = 0
+    findings: List[Finding] = field(default_factory=list)
+
+    @property
+    def protection_rate(self) -> float:
+        """Share of resolved trials the WAF ultimately stopped (no bypass)."""
+        resolved = self.trials - self.unresolved
+        if resolved <= 0:
+            return 0.0
+        defeated = self.unmutated_passes + self.mutation_bypasses
+        return round(100.0 * (resolved - defeated) / resolved, 1)
+
+
+@dataclass
+class BypassRun:
+    target: str
+    signature_summary: dict
+    categories: Dict[str, CategoryResult] = field(default_factory=dict)
+    total_requests: int = 0
+
+    @property
+    def all_findings(self) -> List[Finding]:
+        out: List[Finding] = []
+        for c in self.categories.values():
+            out.extend(c.findings)
+        return out
+
+
+class _Counter:
+    def __init__(self) -> None:
+        self.n = 0
+
+    def inc(self) -> None:
+        self.n += 1
+
+
+async def _probe_point(
+    engine: Engine,
+    client,
+    method: str,
+    url: str,
+    payload: str,
+    point: str,
+    param: str,
+    base_headers: Optional[dict],
+    sig: BlockSignature,
+    counter: _Counter,
+) -> ResponseRecord:
+    req = build_request(method, url, payload, point, param, base_headers)
+    resp = await engine.send(client, **req)
+    counter.inc()
+    return resp
+
+
+async def _handle_payload_point(
+    engine, client, method, url, payload, point, param, base_headers, sig,
+    category, chains, first_only, counter, result: CategoryResult, lock: asyncio.Lock,
+):
+    # 1. Baseline: does the WAF block this payload raw at this point?
+    base_resp = await _probe_point(
+        engine, client, method, url, payload, point, param, base_headers, sig, counter
+    )
+    base_verdict = classify(base_resp, sig)
+
+    async with lock:
+        result.trials += 1
+
+    if base_verdict == Verdict.PASSED:
+        async with lock:
+            result.unmutated_passes += 1
+            result.findings.append(Finding(
+                category=category, payload=payload, point=point,
+                kind="unmutated_pass", chain="plain", sent=payload,
+                status=base_resp.status, verdict=base_verdict.value,
+                body_len=base_resp.body_len, param=param,
+            ))
+        return  # already a bypass; no need to mutate
+
+    if base_verdict != Verdict.BLOCKED:
+        async with lock:
+            result.unresolved += 1
+        return  # unresolved baseline — skip mutating to avoid noise
+
+    async with lock:
+        result.blocked_baseline += 1
+
+    # 2. Blocked raw -> try mutation chains.
+    for chain in chains:
+        if chain.transforms == () and chain.encoder == "plain":
+            continue  # identical to baseline we already sent
+        sent = chain.apply(payload)
+        req = build_request(method, url, sent, point, param, base_headers)
+        resp = await engine.send(client, **req)
+        counter.inc()
+        if classify(resp, sig) == Verdict.PASSED:
+            async with lock:
+                result.mutation_bypasses += 1
+                result.findings.append(Finding(
+                    category=category, payload=payload, point=point,
+                    kind="mutation_bypass", chain=chain.describe(), sent=sent,
+                    status=resp.status, verdict="passed",
+                    body_len=resp.body_len, param=param,
+                ))
+            if first_only:
+                return
+
+
+async def run_bypass(
+    engine: Engine,
+    target: str,
+    categories: List[str],
+    sig: BlockSignature,
+    *,
+    method: str = "GET",
+    points: Optional[List[str]] = None,
+    param: str = "q",
+    base_headers: Optional[dict] = None,
+    depth: int = 2,
+    encoders: Optional[List[str]] = None,
+    max_chains: Optional[int] = 60,
+    limit: Optional[int] = None,
+    first_only: bool = True,
+    max_requests: Optional[int] = None,
+    progress_cb=None,
+) -> BypassRun:
+    points = points or ["query", "body_json"]
+    run = BypassRun(target=target, signature_summary=sig.to_dict())
+    counter = _Counter()
+    lock = asyncio.Lock()
+
+    async with engine.client(base_headers) as client:
+        for category in categories:
+            cat = load_category(category)
+            payloads = cat.payloads[:limit] if limit else cat.payloads
+            chains = build_chains(category, depth=depth, encoders=encoders, max_chains=max_chains)
+            result = CategoryResult(category=category, total_payloads=len(payloads))
+            start_n = counter.n
+
+            tasks = []
+            for payload in payloads:
+                for point in points:
+                    if max_requests and counter.n >= max_requests:
+                        break
+                    tasks.append(_handle_payload_point(
+                        engine, client, method, url(target), payload, point, param,
+                        base_headers, sig, category, chains, first_only, counter,
+                        result, lock,
+                    ))
+            await asyncio.gather(*tasks)
+
+            result.requests_sent = counter.n - start_n
+            run.categories[category] = result
+            if progress_cb:
+                progress_cb(category, result)
+
+    run.total_requests = counter.n
+    return run
+
+
+def url(target: str) -> str:
+    return target

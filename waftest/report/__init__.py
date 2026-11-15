@@ -1,0 +1,295 @@
+"""Reporting — console, JSON, HTML, and per-finding cURL reproduction."""
+from __future__ import annotations
+
+import html as _html
+import json
+import shlex
+from datetime import datetime
+from typing import Dict, Optional
+
+from ..bypass import BypassRun, Finding
+from ..http_engine import build_request
+from ..score import ScoreRun
+
+
+def curl_repro(
+    finding: Finding,
+    target: str,
+    method: str = "GET",
+    base_headers: Optional[Dict[str, str]] = None,
+    verify_tls: bool = True,
+) -> str:
+    """Build a copy-pasteable curl command reproducing a finding."""
+    req = build_request(method, target, finding.sent, finding.point, finding.param, base_headers)
+    parts = ["curl", "-sS", "-i"]
+    if not verify_tls:
+        parts.append("-k")
+    parts += ["-X", req["method"]]
+    for k, v in (req.get("headers") or {}).items():
+        parts += ["-H", shlex.quote(f"{k}: {v}")]
+    if "json" in req:
+        parts += ["-H", "Content-Type: application/json",
+                  "--data", shlex.quote(json.dumps(req["json"]))]
+    elif "data" in req:
+        body = "&".join(f"{k}={v}" for k, v in req["data"].items())
+        parts += ["--data", shlex.quote(body)]
+    parts.append(shlex.quote(req["url"]))
+    return " ".join(parts)
+
+
+def _severity(f: Finding) -> str:
+    return "CRITICAL" if f.kind == "unmutated_pass" else "HIGH"
+
+
+def write_json(run: BypassRun, path: str, meta: dict) -> None:
+    data = {
+        "tool": "waftest",
+        "generated": datetime.utcnow().isoformat() + "Z",
+        "meta": meta,
+        "target": run.target,
+        "signature": run.signature_summary,
+        "total_requests": run.total_requests,
+        "summary": {
+            cat: {
+                "total_payloads": r.total_payloads,
+                "trials": r.trials,
+                "unresolved": r.unresolved,
+                "blocked_baseline": r.blocked_baseline,
+                "unmutated_passes": r.unmutated_passes,
+                "mutation_bypasses": r.mutation_bypasses,
+                "protection_rate": r.protection_rate,
+                "requests_sent": r.requests_sent,
+            }
+            for cat, r in run.categories.items()
+        },
+        "findings": [
+            {**f.to_dict(), "severity": _severity(f),
+             "repro": curl_repro(f, run.target, meta.get("method", "GET"),
+                                 meta.get("headers"), meta.get("verify_tls", True))}
+            for f in run.all_findings
+        ],
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+
+
+def write_html(run: BypassRun, path: str, meta: dict) -> None:
+    rows = []
+    for f in run.all_findings:
+        repro = curl_repro(f, run.target, meta.get("method", "GET"),
+                           meta.get("headers"), meta.get("verify_tls", True))
+        rows.append(
+            "<tr class='{cls}'><td>{sev}</td><td>{cat}</td><td>{pt}</td>"
+            "<td><code>{chain}</code></td><td><code>{pl}</code></td>"
+            "<td>{st}</td><td><pre>{repro}</pre></td></tr>".format(
+                cls="crit" if f.kind == "unmutated_pass" else "high",
+                sev=_severity(f), cat=_html.escape(f.category),
+                pt=_html.escape(f.point), chain=_html.escape(f.chain),
+                pl=_html.escape(f.payload[:120]), st=f.status,
+                repro=_html.escape(repro),
+            )
+        )
+    summ = "".join(
+        "<tr><td>{c}</td><td>{tp}</td><td>{bb}</td><td>{up}</td><td>{mb}</td>"
+        "<td><b>{pr}%</b></td></tr>".format(
+            c=cat, tp=r.total_payloads, bb=r.blocked_baseline,
+            up=r.unmutated_passes, mb=r.mutation_bypasses, pr=r.protection_rate)
+        for cat, r in run.categories.items()
+    )
+    doc = _HTML_TMPL.format(
+        target=_html.escape(run.target),
+        generated=datetime.utcnow().isoformat() + "Z",
+        total=run.total_requests,
+        nfind=len(run.all_findings),
+        summary=summ,
+        rows="".join(rows) or "<tr><td colspan=7>No bypasses found — WAF held.</td></tr>",
+    )
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(doc)
+
+
+def score_to_dict(run: ScoreRun) -> dict:
+    return {
+        "target": run.target,
+        "encoders": run.encoders,
+        "points": run.points,
+        "true_positive_rate": run.true_positive_rate,
+        "true_negative_rate": run.true_negative_rate,
+        "overall": run.overall,
+        "grade": run.grade,
+        "total_requests": run.total_requests,
+        "categories": {
+            c: {
+                "requests": s.total,
+                "blocked": s.blocked,
+                "passed": s.passed,
+                "unresolved": s.unresolved,
+                "true_positive_rate": s.true_positive_rate,
+            }
+            for c, s in run.categories.items()
+        },
+        "benign": {
+            "requests": run.benign.total,
+            "passed": run.benign.passed,
+            "blocked_false_positives": run.benign.blocked,
+            "unresolved": run.benign.unresolved,
+            "true_negative_rate": run.benign.true_negative_rate,
+        },
+    }
+
+
+def write_score_json(run: ScoreRun, path: str, meta: dict) -> None:
+    data = {
+        "tool": "waftest",
+        "report": "score",
+        "generated": datetime.utcnow().isoformat() + "Z",
+        "meta": meta,
+        "score": score_to_dict(run),
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+
+
+def write_scan_json(path: str, meta: dict, *, fingerprint=None, calibration=None,
+                    score=None, bypass: BypassRun = None) -> None:
+    data = {
+        "tool": "waftest",
+        "report": "scan",
+        "generated": datetime.utcnow().isoformat() + "Z",
+        "meta": meta,
+    }
+    if fingerprint is not None:
+        data["fingerprint"] = {
+            "detected": fingerprint.detected,
+            "scores": fingerprint.scores,
+            "wafw00f": fingerprint.wafw00f,
+        }
+    if calibration is not None:
+        data["calibration"] = {
+            "confidence": calibration.confidence,
+            "signature": calibration.signature.to_dict(),
+            "notes": calibration.notes,
+        }
+    if score is not None:
+        data["score"] = score_to_dict(score)
+    if bypass is not None:
+        data["bypass"] = {
+            "total_requests": bypass.total_requests,
+            "summary": {
+                cat: {
+                    "trials": r.trials,
+                    "unmutated_passes": r.unmutated_passes,
+                    "mutation_bypasses": r.mutation_bypasses,
+                    "protection_rate": r.protection_rate,
+                }
+                for cat, r in bypass.categories.items()
+            },
+            "findings": [
+                {**f.to_dict(), "severity": _severity(f),
+                 "repro": curl_repro(f, bypass.target, meta.get("method", "GET"),
+                                     meta.get("headers"), meta.get("verify_tls", True))}
+                for f in bypass.all_findings
+            ],
+        }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+
+
+def write_scan_html(path: str, meta: dict, *, fingerprint=None, calibration=None,
+                    score: ScoreRun = None, bypass: BypassRun = None) -> None:
+    target = meta.get("target", "")
+    sections = []
+
+    if fingerprint is not None:
+        waf = ", ".join(fingerprint.detected) or fingerprint.wafw00f or "none detected"
+        sections.append(f"<h2>WAF fingerprint</h2><p><b>{_html.escape(waf)}</b></p>")
+
+    if score is not None:
+        srows = "".join(
+            "<tr><td>{c}</td><td>{req}</td><td>{bl}</td><td>{tp}%</td></tr>".format(
+                c=c, req=s.total, bl=s.blocked, tp=s.true_positive_rate)
+            for c, s in score.categories.items()
+        )
+        sections.append(
+            "<h2>Efficacy score</h2>"
+            "<p class='grade grade-{g0}'>Grade {g} &middot; overall {ov}%</p>"
+            "<p class='meta'>Detection (true-positive): <b>{tp}%</b> &middot; "
+            "No false positives (true-negative): <b>{tn}%</b> &middot; "
+            "benign blocked: {fp}/{bt}</p>"
+            "<table><tr><th>Category</th><th>Requests</th><th>Blocked</th>"
+            "<th>Detection</th></tr>{rows}</table>".format(
+                g=score.grade, g0=score.grade[0], ov=score.overall,
+                tp=score.true_positive_rate, tn=score.true_negative_rate,
+                fp=score.benign.blocked, bt=score.benign.total, rows=srows)
+        )
+
+    if bypass is not None:
+        brows = []
+        for f in bypass.all_findings:
+            repro = curl_repro(f, bypass.target, meta.get("method", "GET"),
+                               meta.get("headers"), meta.get("verify_tls", True))
+            brows.append(
+                "<tr class='{cls}'><td>{sev}</td><td>{cat}</td><td>{pt}</td>"
+                "<td><code>{chain}</code></td><td><pre>{repro}</pre></td></tr>".format(
+                    cls="crit" if f.kind == "unmutated_pass" else "high",
+                    sev=_severity(f), cat=_html.escape(f.category),
+                    pt=_html.escape(f.point), chain=_html.escape(f.chain),
+                    repro=_html.escape(repro)))
+        sections.append(
+            "<h2>Bypass findings ({n})</h2>"
+            "<table><tr><th>Severity</th><th>Category</th><th>Point</th>"
+            "<th>Chain</th><th>Reproduce</th></tr>{rows}</table>".format(
+                n=len(bypass.all_findings),
+                rows="".join(brows) or "<tr><td colspan=5>No bypasses found.</td></tr>"))
+
+    doc = _SCAN_TMPL.format(
+        target=_html.escape(target),
+        generated=datetime.utcnow().isoformat() + "Z",
+        body="".join(sections),
+    )
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(doc)
+
+
+_SCAN_TMPL = """<!doctype html><html><head><meta charset="utf-8">
+<title>waftest scan — {target}</title><style>
+body{{font:14px/1.5 system-ui,Segoe UI,Arial;margin:2rem;color:#111;background:#fafafa}}
+h1{{font-size:1.5rem}} h2{{margin-top:1.8rem;border-bottom:2px solid #eee;padding-bottom:4px}}
+table{{border-collapse:collapse;width:100%;margin:.6rem 0;background:#fff}}
+th,td{{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}
+th{{background:#f0f0f0}} code{{background:#f4f4f4;padding:1px 4px;border-radius:3px}}
+pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-size:12px}}
+tr.crit td:first-child{{color:#b00020;font-weight:700}}
+tr.high td:first-child{{color:#c67100;font-weight:700}}
+.meta{{color:#555}} .grade{{font-size:1.3rem;font-weight:700}}
+.grade-A{{color:#1a7f37}} .grade-B{{color:#4a7f1a}} .grade-C{{color:#9a7d00}}
+.grade-D{{color:#c05621}} .grade-F{{color:#b00020}}</style></head><body>
+<h1>waftest — full WAF scan</h1>
+<p class="meta">Target: <b>{target}</b> &middot; Generated: {generated}</p>
+{body}
+<p class="meta">Authorized QA testing artifact.</p></body></html>"""
+
+
+_HTML_TMPL = """<!doctype html><html><head><meta charset="utf-8">
+<title>waftest report — {target}</title><style>
+body{{font:14px/1.5 system-ui,Segoe UI,Arial;margin:2rem;color:#111;background:#fafafa}}
+h1{{font-size:1.4rem}} table{{border-collapse:collapse;width:100%;margin:1rem 0;background:#fff}}
+th,td{{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}
+th{{background:#f0f0f0}} code{{background:#f4f4f4;padding:1px 4px;border-radius:3px}}
+pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-size:12px}}
+tr.crit td:first-child{{color:#b00020;font-weight:700}}
+tr.high td:first-child{{color:#c67100;font-weight:700}}
+.meta{{color:#555}}</style></head><body>
+<h1>waftest — WAF bypass report</h1>
+<p class="meta">Target: <b>{target}</b><br>Generated: {generated}<br>
+Total requests: {total} &middot; Findings: <b>{nfind}</b></p>
+<h2>Per-category summary</h2>
+<table><tr><th>Category</th><th>Payloads</th><th>Blocked raw</th>
+<th>Missed raw (CRIT)</th><th>Bypassed via mutation</th><th>Protection rate</th></tr>
+{summary}</table>
+<h2>Findings</h2>
+<table><tr><th>Severity</th><th>Category</th><th>Point</th><th>Mutation chain</th>
+<th>Base payload</th><th>Status</th><th>Reproduce (curl)</th></tr>
+{rows}</table>
+<p class="meta">Authorized QA testing artifact. Reproduce findings against your own
+environment only.</p></body></html>"""

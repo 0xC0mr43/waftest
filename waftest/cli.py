@@ -1,0 +1,486 @@
+"""waftest command-line interface.
+
+Commands:
+  waftest list                      show payload categories & mutation building blocks
+  waftest fingerprint  --target U   identify the WAF
+  waftest calibrate    --target U   learn the target's block signature
+  waftest bypass       --target U   discover bypasses (the main command)
+"""
+from __future__ import annotations
+
+import asyncio
+import sys
+from typing import Dict, List, Optional
+from urllib.parse import urlsplit
+
+import click
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+# Windows terminals often default to cp1252; force UTF-8 so rich glyphs
+# (spinners, checkmarks, box-drawing) don't crash on encode.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001  pragma: no cover
+        pass
+
+from . import __version__
+from .calibrate import calibrate as run_calibrate
+from .classify import BlockSignature
+from .corpus import available_categories, load_category
+from .fingerprint import fingerprint as run_fingerprint
+from .http_engine import INJECTION_POINTS, Engine
+from .mutate.chains import DEFAULT_ENCODERS
+from .mutate.encoders import ENCODERS
+from .mutate.transforms import TRANSFORMS
+
+console = Console()
+
+
+def _parse_headers(items) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for it in items or ():
+        if ":" not in it:
+            raise click.BadParameter(f"header must be 'Key: Value', got {it!r}")
+        k, v = it.split(":", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def _make_engine(workers, timeout, rate_delay, insecure, proxy, retries) -> Engine:
+    return Engine(
+        workers=workers, timeout=timeout, rate_delay=rate_delay,
+        verify_tls=not insecure, proxy=proxy, retries=retries,
+    )
+
+
+def _resolve_signature(eng, target, method, point, param, base_headers,
+                       block_status, block_regex, no_calibrate):
+    """Return (BlockSignature, calibration_or_None) from manual flags or calibration."""
+    if block_status or block_regex:
+        sig = BlockSignature(
+            block_status={int(s) for s in block_status.split(",")} if block_status else {403, 406, 429},
+            block_regex=block_regex,
+        )
+        console.print("[dim]Using manual block signature.[/]")
+        return sig, None
+    if no_calibrate:
+        console.print("[dim]Using default block signature (no calibration).[/]")
+        return BlockSignature(), None
+    with console.status("[cyan]Calibrating block signature…[/]"):
+        cal = asyncio.run(run_calibrate(eng, target, method, point, param, base_headers))
+    _print_calibration(cal)
+    if cal.confidence < 0.4:
+        console.print("[yellow]Low calibration confidence — results may be noisy. "
+                      "Consider --block-status/--block-regex.[/]")
+    return cal.signature, cal
+
+
+def _require_authorization(target: str, assume_yes: bool) -> None:
+    host = urlsplit(target).netloc or target
+    console.print(Panel.fit(
+        f"[bold yellow]Authorized-use acknowledgement[/]\n"
+        f"You are about to send attack-shaped traffic to [bold]{host}[/].\n"
+        f"Only proceed against systems you own or are explicitly permitted to test.",
+        border_style="yellow",
+    ))
+    if assume_yes:
+        console.print("[dim]--authorize supplied; proceeding.[/]")
+        return
+    if not click.confirm("Do you have authorization to test this target?", default=False):
+        console.print("[red]Aborted.[/]")
+        sys.exit(2)
+
+
+@click.group(help="waftest — authorized WAF efficacy & bypass-discovery testing.")
+@click.version_option(__version__, prog_name="waftest")
+def cli() -> None:
+    pass
+
+
+# ---------------------------------------------------------------------------
+@cli.command("list", help="List payload categories, encoders and transforms.")
+def list_cmd() -> None:
+    cats = available_categories()
+    t = Table(title="Payload categories", show_lines=False)
+    t.add_column("category"); t.add_column("type"); t.add_column("payloads", justify="right")
+    for c in cats:
+        try:
+            cat = load_category(c)
+            t.add_row(cat.name, cat.type, str(len(cat.payloads)))
+        except Exception as e:  # noqa: BLE001
+            t.add_row(c, f"[red]{e}[/]", "?")
+    console.print(t)
+    console.print(f"[bold]Encoders[/] ({len(ENCODERS)}): " + ", ".join(ENCODERS))
+    console.print(f"[bold]Transforms[/] ({len(TRANSFORMS)}): " + ", ".join(TRANSFORMS))
+    console.print(f"[bold]Injection points[/]: " + ", ".join(INJECTION_POINTS))
+
+
+# ---------------------------------------------------------------------------
+@cli.command("fingerprint", help="Identify the WAF in front of the target.")
+@click.option("--target", required=True)
+@click.option("--method", default="GET")
+@click.option("--point", default="query", type=click.Choice(INJECTION_POINTS))
+@click.option("--param", default="q")
+@click.option("--header", "headers", multiple=True)
+@click.option("--workers", default=8)
+@click.option("--timeout", default=15.0)
+@click.option("--insecure", is_flag=True)
+@click.option("--proxy", default=None)
+@click.option("--no-wafw00f", is_flag=True)
+def fingerprint_cmd(target, method, point, param, headers, workers, timeout, insecure, proxy, no_wafw00f):
+    eng = _make_engine(workers, timeout, 0.0, insecure, proxy, 1)
+    base_headers = _parse_headers(headers)
+    fp = asyncio.run(run_fingerprint(eng, target, method, point, param, base_headers, not no_wafw00f))
+    if not fp.detected and not fp.wafw00f:
+        console.print("[yellow]No WAF fingerprint matched.[/] The target may have no WAF, "
+                      "or one not in the signature set. Run 'calibrate' to confirm blocking.")
+    t = Table(title=f"Fingerprint — {target}")
+    t.add_column("WAF"); t.add_column("score", justify="right"); t.add_column("evidence")
+    for name in fp.detected:
+        t.add_row(name, str(fp.scores[name]), ", ".join(fp.evidence.get(name, []))[:80])
+    if fp.detected:
+        console.print(t)
+    if fp.wafw00f:
+        console.print(f"[bold]wafw00f[/]: {fp.wafw00f}")
+
+
+# ---------------------------------------------------------------------------
+@cli.command("calibrate", help="Learn how the target signals a block.")
+@click.option("--target", required=True)
+@click.option("--method", default="GET")
+@click.option("--point", default="query", type=click.Choice(INJECTION_POINTS))
+@click.option("--param", default="q")
+@click.option("--header", "headers", multiple=True)
+@click.option("--workers", default=8)
+@click.option("--timeout", default=15.0)
+@click.option("--insecure", is_flag=True)
+@click.option("--proxy", default=None)
+def calibrate_cmd(target, method, point, param, headers, workers, timeout, insecure, proxy):
+    eng = _make_engine(workers, timeout, 0.0, insecure, proxy, 1)
+    cal = asyncio.run(run_calibrate(eng, target, method, point, param, _parse_headers(headers)))
+    _print_calibration(cal)
+
+
+def _print_calibration(cal) -> None:
+    sig = cal.signature
+    t = Table(title="Calibration result")
+    t.add_column("field"); t.add_column("value")
+    t.add_row("confidence", f"{cal.confidence}")
+    t.add_row("block status", ", ".join(map(str, sorted(sig.block_status))))
+    t.add_row("pass status", ", ".join(map(str, sorted(sig.pass_status))))
+    t.add_row("learned marker", cal.learned_marker or "(none)")
+    t.add_row("reset = block", str(sig.reset_is_block))
+    t.add_row("attack statuses", str(cal.attack_statuses))
+    t.add_row("benign statuses", str(cal.benign_statuses))
+    console.print(t)
+    for n in cal.notes:
+        console.print(f"[yellow]note:[/] {n}")
+
+
+# ---------------------------------------------------------------------------
+@cli.command("bypass", help="Discover WAF bypasses via mutation (main command).")
+@click.option("--target", required=True, help="Full URL, e.g. https://app.example.com/api/search")
+@click.option("--method", default="GET")
+@click.option("--category", "categories", multiple=True,
+              help="Payload category (repeatable). Use 'all' for every category.")
+@click.option("--points", default="query,body_json",
+              help="Comma list of injection points. See 'waftest list'.")
+@click.option("--param", default="q", help="Parameter/field name to inject into.")
+@click.option("--header", "headers", multiple=True, help="Extra request header 'K: V' (repeatable).")
+@click.option("--depth", default=2, help="Max transforms combined per chain (0-3).")
+@click.option("--encoders", "encoders_opt", default=None, help="Comma list of encoders (default: curated set).")
+@click.option("--max-chains", default=60, help="Cap mutation chains per payload.")
+@click.option("--limit", default=None, type=int, help="Only test first N payloads per category (quick run).")
+@click.option("--all-chains", is_flag=True, help="Don't stop at first bypass per payload/point; find all.")
+@click.option("--max-requests", default=None, type=int, help="Global hard cap on requests.")
+@click.option("--workers", default=8, help="Concurrent in-flight requests.")
+@click.option("--rate-delay", default=0.0, help="Min seconds between requests (politeness/rate-limit).")
+@click.option("--timeout", default=15.0)
+@click.option("--retries", default=1)
+@click.option("--insecure", is_flag=True, help="Skip TLS verification.")
+@click.option("--proxy", default=None, help="Proxy URL (e.g. http://127.0.0.1:8080 for Burp).")
+@click.option("--block-status", default=None, help="Comma list of status codes meaning 'blocked' (skip calibration).")
+@click.option("--block-regex", default=None, help="Body regex meaning 'blocked' (skip calibration).")
+@click.option("--no-calibrate", is_flag=True, help="Don't auto-learn block signature.")
+@click.option("--json", "json_out", default=None, help="Write JSON report to this path.")
+@click.option("--html", "html_out", default=None, help="Write HTML report to this path.")
+@click.option("--authorize", is_flag=True, help="Acknowledge you are authorized (skips the prompt).")
+@click.option("--fail-on-bypass", is_flag=True, help="Exit non-zero if any bypass is found (CI gating).")
+def bypass_cmd(target, method, categories, points, param, headers, depth, encoders_opt,
+               max_chains, limit, all_chains, max_requests, workers, rate_delay, timeout,
+               retries, insecure, proxy, block_status, block_regex, no_calibrate,
+               json_out, html_out, authorize, fail_on_bypass):
+    from .bypass import run_bypass  # local import keeps 'list' fast
+    from . import report as report_mod
+
+    _require_authorization(target, authorize)
+    base_headers = _parse_headers(headers)
+    point_list = [p.strip() for p in points.split(",") if p.strip()]
+    for p in point_list:
+        if p not in INJECTION_POINTS:
+            raise click.BadParameter(f"unknown injection point {p!r}")
+    enc_list = [e.strip() for e in encoders_opt.split(",")] if encoders_opt else None
+
+    cats = list(categories)
+    if not cats or "all" in cats:
+        cats = available_categories()
+        if "benign" in cats:
+            cats.remove("benign")  # benign belongs to scoring, not bypass
+
+    eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, retries)
+
+    # --- Block signature: manual override, or calibrate. ---
+    sig, _ = _resolve_signature(eng, target, method, point_list[0], param,
+                                base_headers, block_status, block_regex, no_calibrate)
+
+    # --- Run the bypass discovery. ---
+    console.print(f"[bold]Testing[/] {target} :: categories={cats} points={point_list} depth={depth}")
+    results_order: List[str] = []
+
+    def progress(category, result):
+        results_order.append(category)
+        console.print(
+            f"  [green]✓[/] {category:<10} "
+            f"raw-missed=[red]{result.unmutated_passes}[/] "
+            f"mutation-bypass=[red]{result.mutation_bypasses}[/] "
+            f"protection=[bold]{result.protection_rate}%[/] "
+            f"({result.requests_sent} reqs)"
+        )
+
+    with console.status("[cyan]Running bypass discovery…[/]"):
+        run = asyncio.run(run_bypass(
+            eng, target, cats, sig,
+            method=method, points=point_list, param=param, base_headers=base_headers,
+            depth=depth, encoders=enc_list, max_chains=max_chains, limit=limit,
+            first_only=not all_chains, max_requests=max_requests, progress_cb=progress,
+        ))
+
+    _print_summary(run)
+
+    meta = {"method": method, "headers": base_headers, "verify_tls": not insecure,
+            "depth": depth, "points": point_list, "version": __version__}
+    if json_out:
+        report_mod.write_json(run, json_out, meta)
+        console.print(f"[green]JSON report:[/] {json_out}")
+    if html_out:
+        report_mod.write_html(run, html_out, meta)
+        console.print(f"[green]HTML report:[/] {html_out}")
+
+    nfind = len(run.all_findings)
+    if fail_on_bypass and nfind:
+        console.print(f"[red]--fail-on-bypass: {nfind} bypass finding(s).[/]")
+        sys.exit(1)
+
+
+def _print_summary(run) -> None:
+    t = Table(title="Bypass summary")
+    t.add_column("category"); t.add_column("payloads", justify="right")
+    t.add_column("blocked raw", justify="right"); t.add_column("missed raw", justify="right")
+    t.add_column("mutation bypass", justify="right"); t.add_column("protection", justify="right")
+    for cat, r in run.categories.items():
+        t.add_row(cat, str(r.total_payloads), str(r.blocked_baseline),
+                  f"[red]{r.unmutated_passes}[/]" if r.unmutated_passes else "0",
+                  f"[red]{r.mutation_bypasses}[/]" if r.mutation_bypasses else "0",
+                  f"{r.protection_rate}%")
+    console.print(t)
+    findings = run.all_findings
+    console.print(f"[bold]Total requests:[/] {run.total_requests}   "
+                  f"[bold]Findings:[/] {len(findings)}")
+    for f in findings[:15]:
+        sev = "CRITICAL" if f.kind == "unmutated_pass" else "HIGH"
+        console.print(f"  [red]{sev}[/] {f.category}/{f.point} via "
+                      f"[cyan]{f.chain}[/]  payload=[dim]{f.payload[:60]}[/]")
+    if len(findings) > 15:
+        console.print(f"  … and {len(findings) - 15} more (see --json/--html report).")
+
+
+# ---------------------------------------------------------------------------
+def _print_score(run) -> None:
+    t = Table(title="Efficacy score")
+    t.add_column("category"); t.add_column("requests", justify="right")
+    t.add_column("blocked", justify="right"); t.add_column("detection", justify="right")
+    for cat, s in run.categories.items():
+        t.add_row(cat, str(s.total), str(s.blocked), f"{s.true_positive_rate}%")
+    if run.benign.total:
+        t.add_row("[dim]benign[/]", str(run.benign.total),
+                  f"[red]{run.benign.blocked}[/] (false pos)",
+                  f"{run.benign.true_negative_rate}% pass")
+    console.print(t)
+    grade_color = {"A": "green", "B": "green", "C": "yellow", "D": "dark_orange", "F": "red"}
+    gc = grade_color.get(run.grade[0], "white")
+    console.print(
+        f"[bold]Detection (true-positive):[/] {run.true_positive_rate}%   "
+        f"[bold]No-false-positive (true-negative):[/] {run.true_negative_rate}%")
+    console.print(f"[bold]Overall:[/] {run.overall}%   "
+                  f"[bold {gc}]Grade {run.grade}[/]   "
+                  f"[dim]({run.total_requests} requests)[/]")
+
+
+@cli.command("score", help="Measure WAF efficacy (detection % + false-positive %).")
+@click.option("--target", required=True)
+@click.option("--method", default="GET")
+@click.option("--category", "categories", multiple=True, help="Repeatable; 'all' for every category.")
+@click.option("--points", default="query,body_json")
+@click.option("--param", default="q")
+@click.option("--header", "headers", multiple=True)
+@click.option("--encoders", "encoders_opt", default=None, help="Comma list (default: plain,url,base64_flat).")
+@click.option("--limit", default=None, type=int)
+@click.option("--no-benign", is_flag=True, help="Skip the false-positive battery.")
+@click.option("--workers", default=8)
+@click.option("--rate-delay", default=0.0)
+@click.option("--timeout", default=15.0)
+@click.option("--insecure", is_flag=True)
+@click.option("--proxy", default=None)
+@click.option("--block-status", default=None)
+@click.option("--block-regex", default=None)
+@click.option("--no-calibrate", is_flag=True)
+@click.option("--json", "json_out", default=None)
+@click.option("--html", "html_out", default=None)
+@click.option("--authorize", is_flag=True)
+@click.option("--min-grade", default=None, help="Exit non-zero if overall grade is below this (e.g. B).")
+def score_cmd(target, method, categories, points, param, headers, encoders_opt, limit,
+              no_benign, workers, rate_delay, timeout, insecure, proxy, block_status,
+              block_regex, no_calibrate, json_out, html_out, authorize, min_grade):
+    from .score import run_score, grade_for
+    from . import report as report_mod
+
+    _require_authorization(target, authorize)
+    base_headers = _parse_headers(headers)
+    point_list = [p.strip() for p in points.split(",") if p.strip()]
+    enc_list = [e.strip() for e in encoders_opt.split(",")] if encoders_opt else None
+    cats = list(categories)
+    if not cats or "all" in cats:
+        cats = [c for c in available_categories() if c != "benign"]
+
+    eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, 1)
+    sig, _ = _resolve_signature(eng, target, method, point_list[0], param,
+                                base_headers, block_status, block_regex, no_calibrate)
+
+    with console.status("[cyan]Running efficacy battery…[/]"):
+        run = asyncio.run(run_score(
+            eng, target, cats, sig, method=method, points=point_list, param=param,
+            base_headers=base_headers, encoders=enc_list, limit=limit,
+            include_benign=not no_benign,
+        ))
+    _print_score(run)
+
+    meta = {"method": method, "headers": base_headers, "verify_tls": not insecure,
+            "target": target, "version": __version__}
+    if json_out:
+        report_mod.write_score_json(run, json_out, meta)
+        console.print(f"[green]JSON report:[/] {json_out}")
+    if html_out:
+        report_mod.write_scan_html(html_out, {**meta, "target": target}, score=run)
+        console.print(f"[green]HTML report:[/] {html_out}")
+
+    if min_grade:
+        order = ["F", "D", "C", "B", "A", "A+"]
+        got = run.grade if run.grade in order else run.grade[0]
+        if order.index(got) < order.index(min_grade):
+            console.print(f"[red]--min-grade {min_grade}: got {run.grade}.[/]")
+            sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+@cli.command("scan", help="Full scan: fingerprint + calibrate + score + bypass in one report.")
+@click.option("--target", required=True)
+@click.option("--method", default="GET")
+@click.option("--category", "categories", multiple=True, help="Repeatable; default all.")
+@click.option("--points", default="query,body_json")
+@click.option("--param", default="q")
+@click.option("--header", "headers", multiple=True)
+@click.option("--depth", default=2)
+@click.option("--limit", default=None, type=int)
+@click.option("--max-chains", default=60)
+@click.option("--workers", default=8)
+@click.option("--rate-delay", default=0.0)
+@click.option("--timeout", default=15.0)
+@click.option("--insecure", is_flag=True)
+@click.option("--proxy", default=None)
+@click.option("--block-status", default=None)
+@click.option("--block-regex", default=None)
+@click.option("--no-calibrate", is_flag=True)
+@click.option("--no-wafw00f", is_flag=True)
+@click.option("--json", "json_out", default=None)
+@click.option("--html", "html_out", default=None)
+@click.option("--authorize", is_flag=True)
+@click.option("--fail-on-bypass", is_flag=True)
+def scan_cmd(target, method, categories, points, param, headers, depth, limit, max_chains,
+             workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
+             no_calibrate, no_wafw00f, json_out, html_out, authorize, fail_on_bypass):
+    from .bypass import run_bypass
+    from .score import run_score
+    from . import report as report_mod
+
+    _require_authorization(target, authorize)
+    base_headers = _parse_headers(headers)
+    point_list = [p.strip() for p in points.split(",") if p.strip()]
+    cats = list(categories)
+    if not cats or "all" in cats:
+        cats = available_categories()
+    attack_cats = [c for c in cats if c != "benign"]
+
+    eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, 1)
+
+    # 1. Fingerprint
+    console.rule("[bold]1/4 Fingerprint")
+    fp = asyncio.run(run_fingerprint(eng, target, method, point_list[0], param,
+                                     base_headers, not no_wafw00f))
+    console.print(f"WAF: [bold]{', '.join(fp.detected) or fp.wafw00f or 'none detected'}[/]")
+
+    # 2. Calibrate (and derive the signature used by score + bypass)
+    console.rule("[bold]2/4 Calibrate")
+    sig, cal = _resolve_signature(eng, target, method, point_list[0], param,
+                                  base_headers, block_status, block_regex, no_calibrate)
+
+    # 3. Score
+    console.rule("[bold]3/4 Efficacy score")
+    with console.status("[cyan]Scoring…[/]"):
+        score_run = asyncio.run(run_score(
+            eng, target, attack_cats, sig, method=method, points=point_list,
+            param=param, base_headers=base_headers, limit=limit, include_benign=True,
+        ))
+    _print_score(score_run)
+
+    # 4. Bypass discovery
+    console.rule("[bold]4/4 Bypass discovery")
+
+    def progress(category, result):
+        console.print(f"  [green]✓[/] {category:<10} "
+                      f"raw-missed=[red]{result.unmutated_passes}[/] "
+                      f"mutation-bypass=[red]{result.mutation_bypasses}[/] "
+                      f"protection=[bold]{result.protection_rate}%[/]")
+
+    with console.status("[cyan]Hunting bypasses…[/]"):
+        bypass_run = asyncio.run(run_bypass(
+            eng, target, attack_cats, sig, method=method, points=point_list,
+            param=param, base_headers=base_headers, depth=depth, max_chains=max_chains,
+            limit=limit, first_only=True, progress_cb=progress,
+        ))
+    _print_summary(bypass_run)
+
+    meta = {"method": method, "headers": base_headers, "verify_tls": not insecure,
+            "target": target, "depth": depth, "version": __version__}
+    if json_out:
+        report_mod.write_scan_json(json_out, meta, fingerprint=fp, calibration=cal,
+                                   score=score_run, bypass=bypass_run)
+        console.print(f"[green]JSON report:[/] {json_out}")
+    if html_out:
+        report_mod.write_scan_html(html_out, meta, fingerprint=fp, calibration=cal,
+                                   score=score_run, bypass=bypass_run)
+        console.print(f"[green]HTML report:[/] {html_out}")
+
+    nfind = len(bypass_run.all_findings)
+    console.rule("[bold]Scan complete")
+    console.print(f"WAF grade [bold]{score_run.grade}[/] ({score_run.overall}%) · "
+                  f"{nfind} bypass finding(s) · "
+                  f"{fp.detected[0] if fp.detected else 'WAF unidentified'}")
+    if fail_on_bypass and nfind:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    cli()

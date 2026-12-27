@@ -54,9 +54,23 @@ live against the bundled mock WAF.
 
 ## 3. Research findings not yet implemented (prioritized roadmap)
 
-### 3.1 HTTP/1.1 desync / request smuggling — highest value, highest risk
+### 3.1 HTTP/1.1 desync / request smuggling — IMPLEMENTED 2026-12-27 (timing-only)
 
-**Finding:** James Kettle's 2025 *"HTTP/1.1 Must Die: The Desync Endgame"*
+**Update:** the detection-only probe described below was built and shipped
+as the new `waftest desync` command. It implements exactly step 1-3 of the
+design sketch (raw-socket layer, detection-only timing probes, explicit
+extra-consent gate) with CL.TE, TE.CL, and three TE.TE header-obfuscation
+variants (duplicate header, space-before-colon, tab-before-value). Step 4
+(byte-exact CVE-style classification report) is covered by each probe's
+`technique` field and description text. **Deliberately not implemented:**
+the "canary" second-request technique that would *confirm* exploitability —
+see the rationale in the original finding below, which still applies; a
+suspicious timing result is a signal to escalate to a formal engagement, not
+something this tool tries to confirm further. Verified: 10 new tests
+(including a real local-socket hang-vs-fast-response test), smoke-tested
+live against the bundled mock WAF.
+
+**Original finding (for reference):** James Kettle's 2025 *"HTTP/1.1 Must Die: The Desync Endgame"*
 and 2026 *"HTTP Terminator"* (Black Hat USA / DEF CON) describe this as a
 **protocol-structural flaw, not a bug list** — new classes (0.CL desync,
 Expect-based desync) are still being found, and desync is "still extremely
@@ -179,16 +193,16 @@ the existing `curl_repro` string as `message.text`.
 | Unicode-normalization / homoglyph encoders | ✅ | ❌ | — | ❌ | partial |
 | GraphQL-specific evasion transforms | ✅ | ❌ | — | ❌ | ❌ |
 | **Replays real app traffic for false positives** | ✅ (`legit`, + Postman import) | ❌ (synthetic only) | ❌ | ❌ | ❌ |
-| HTTP/1.1 desync testing | ❌ (roadmap §3.1) | ❌ | ❌ | ❌ | ❌ |
+| HTTP/1.1 desync detection (timing-only) | ✅ (`desync`, §3.1) | ❌ | ❌ | ❌ | ❌ |
 | TLS/JA3-JA4 fingerprint control | ❌ (roadmap §3.2) | ❌ | ❌ | ❌ | ❌ |
 | SARIF / CI-native findings | ❌ (roadmap §3.5) | ❌ | ❌ | ❌ | ❌ |
 
-waftest is, as far as this research found, the only tool in this
-comparison set that does guided mutation learning, real-traffic false-
-positive replay, *and* Unicode/GraphQL-specific evasion — the desync and
-TLS-fingerprint gaps (§3.1, §3.2) are shared with every other tool here, not
-a waftest-specific weakness, and are flagged as the two highest-value next
-investments precisely because nothing in this space covers them either.
+waftest is, as far as this research found, the only tool in this comparison
+set that does guided mutation learning, real-traffic false-positive replay,
+timing-based desync detection, *and* Unicode/GraphQL-specific evasion. The
+remaining TLS-fingerprint gap (§3.2) is shared with every other tool here,
+not a waftest-specific weakness, and is flagged as the next highest-value
+investment precisely because nothing in this space covers it either.
 
 ---
 

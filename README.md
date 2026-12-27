@@ -31,6 +31,7 @@ copy-pasteable `curl` to reproduce it, so your team can fix the rule.
 | JSON / HTML report | ✅ | ✅ | ❌ | ❌ | ❌ |
 | CI gating (`--fail-on-bypass`) | ✅ | partial | ❌ | ❌ | ❌ |
 | **Replays YOUR real traffic for false positives** | ✅ (`legit`, + Postman import) | ❌ (synthetic only) | ❌ | ❌ | ❌ |
+| HTTP/1.1 desync / request-smuggling detection | ✅ (`desync`, timing-only) | ❌ | ❌ | ❌ | ❌ |
 
 ## Install
 
@@ -203,6 +204,39 @@ for `429`/`503`: `--workers 50 --rate-delay 0`. (JS challenges / CAPTCHA /
 TLS-fingerprint defenses need a real browser and are out of scope for an HTTP
 CLI.)
 
+## Detecting HTTP/1.1 desync / request smuggling (`desync`)
+
+⚠️ **This command is categorically different from every other check in
+waftest.** A true positive means the target's front-end and backend
+disagree about where a request ends — which can let one client's request
+get mixed with *another, unrelated user's* traffic. Every other command
+in this tool only ever affects the single request it sends; `desync` is the
+one place that isn't guaranteed, which is why it exists in its own command
+with its own extra consent gate, separate from `--authorize`.
+
+`desync` is **detection-only**, using the safest documented method
+(PortSwigger's timing-based technique): each probe is one ambiguous
+request — conflicting `Content-Length`/`Transfer-Encoding` framing in the
+classic CL.TE/TE.CL/TE.TE patterns — sent on its own fresh connection that
+waftest closes itself immediately after. There is no "canary" second
+request and nothing is ever left sitting on a shared connection. If the
+front-end and backend parse the ambiguous framing differently, one of them
+hangs waiting for bytes that will never come — that hang, timed against a
+normal baseline request, is the only signal this command looks for.
+
+```bash
+waftest desync --target https://app.example.com/ --authorize \
+    --i-understand-the-desync-risk --html desync.html --json desync.json
+```
+
+Omit `--i-understand-the-desync-risk` to get an interactive confirmation
+instead. **If you get a suspicious finding: stop.** Don't try to confirm or
+exploit it with this tool or any other — escalate to a formal, scoped
+penetration-test engagement. See
+[`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §3.1 for the
+full research background and why the exploit-confirming "canary" technique
+is deliberately excluded from this tool.
+
 ## Guided mutation search (learns which bypasses work, gets faster over time)
 
 Blind enumeration re-tries the same handful of generically-effective
@@ -278,10 +312,12 @@ to fold the real-traffic check into the single combined report, and
 - [x] Unicode-normalization-mismatch encoders (`homoglyph`, `unicode_fullwidth`).
 - [x] GraphQL-specific evasion transforms (whitespace, alias, introspection
       keyword, nested-argument relocation).
-- [ ] **HTTP/1.1 desync / request-smuggling probing** (raw-socket, detection-
-      only first; see [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §3.1 for the design — deliberately
-      scoped carefully, since a real desync probe can affect other users'
-      traffic on a shared backend connection).
+- [x] **`desync` command: HTTP/1.1 desync / request-smuggling detection**
+      (raw-socket, timing-only — CL.TE/TE.CL/TE.TE; its own extra consent
+      gate beyond `--authorize`; see
+      [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §3.1).
+      The exploit-confirming "canary" technique remains deliberately
+      unimplemented — see that section for why.
 - [ ] TLS/JA3-JA4 fingerprint impersonation for `--bot` testing (`curl_cffi`;
       see §3.2 of the research doc).
 - [ ] Latency/timing-based DoS-amplification signal (GraphQL complexity, §3.3).

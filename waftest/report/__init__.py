@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Dict, Optional
 
 from ..bypass import BypassRun, Finding
+from ..desync import DesyncRun
 from ..http_engine import build_request
 from ..legit import LegitRun
 from ..score import ScoreRun
@@ -231,6 +232,82 @@ Generated: {generated} &middot; Total requests: {total}</p>
 <p class="meta">Every row marked BLOCKED is a real request your application
 accepts that the WAF rejected — a genuine false positive to fix, not a
 synthetic test.</p></body></html>"""
+
+
+def desync_to_dict(run: DesyncRun) -> dict:
+    return {
+        "target": run.target,
+        "baseline_ms": run.baseline_ms,
+        "read_timeout_s": run.read_timeout_s,
+        "note": "Detection-only timing probes. A suspicious result means escalate to a "
+                "formal pentest engagement, not exploit further with this tool.",
+        "results": [
+            {
+                "name": r.name, "technique": r.technique, "description": r.description,
+                "elapsed_ms": r.elapsed_ms, "timed_out": r.timed_out, "error": r.error,
+                "suspicious": r.suspicious(run.baseline_ms, run.read_timeout_s),
+            }
+            for r in run.results
+        ],
+        "suspicious_count": len(run.suspicious_findings),
+    }
+
+
+def write_desync_json(run: DesyncRun, path: str, meta: dict) -> None:
+    data = {
+        "tool": "waftest", "report": "desync",
+        "generated": datetime.utcnow().isoformat() + "Z",
+        "meta": meta, "desync": desync_to_dict(run),
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+
+
+def write_desync_html(run: DesyncRun, path: str, meta: dict) -> None:
+    rows = []
+    for r in run.results:
+        susp = r.suspicious(run.baseline_ms, run.read_timeout_s)
+        rows.append(
+            "<tr class='{cls}'><td>{name}</td><td>{tech}</td><td>{desc}</td>"
+            "<td>{ms}</td><td>{to}</td><td>{verdict}</td></tr>".format(
+                cls="susp" if susp else ("err" if r.error else "ok"),
+                name=_html.escape(r.name), tech=_html.escape(r.technique),
+                desc=_html.escape(r.description), ms=r.elapsed_ms,
+                to="yes" if r.timed_out else "no",
+                verdict=("SUSPICIOUS" if susp else (_html.escape(r.error) if r.error else "ok")),
+            )
+        )
+    doc = _DESYNC_TMPL.format(
+        target=_html.escape(run.target),
+        generated=datetime.utcnow().isoformat() + "Z",
+        baseline=run.baseline_ms, timeout=run.read_timeout_s,
+        nsusp=len(run.suspicious_findings),
+        rows="".join(rows),
+    )
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(doc)
+
+
+_DESYNC_TMPL = """<!doctype html><html><head><meta charset="utf-8">
+<title>waftest desync report — {target}</title><style>
+body{{font:14px/1.5 system-ui,Segoe UI,Arial;margin:2rem;color:#111;background:#fafafa}}
+h1{{font-size:1.4rem}} table{{border-collapse:collapse;width:100%;margin:1rem 0;background:#fff}}
+th,td{{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}
+th{{background:#f0f0f0}} tr.susp{{background:#fde8e8}} tr.susp td:last-child{{color:#b00020;font-weight:700}}
+tr.err{{background:#f5f5f5;color:#888}} .meta{{color:#555}} .warn{{color:#b00020;font-weight:700}}
+</style></head><body>
+<h1>waftest — HTTP/1.1 desync detection (timing-only)</h1>
+<p class="meta">Target: <b>{target}</b> &middot; Generated: {generated}<br>
+Baseline response time: {baseline}ms &middot; Read timeout: {timeout}s</p>
+<p class="warn">{nsusp} suspicious finding(s). A suspicious result means the target's
+front-end and backend may disagree about request framing — this can affect OTHER
+USERS' traffic, not just this test. Escalate to a formal, scoped penetration-test
+engagement rather than exploring further with this tool.</p>
+<table><tr><th>Probe</th><th>Technique</th><th>Description</th><th>Elapsed (ms)</th>
+<th>Timed out</th><th>Verdict</th></tr>{rows}</table>
+<p class="meta">Detection-only: no canary/second-request was sent on any probe
+connection, and no request was left incomplete on a connection this tool did not
+immediately close itself.</p></body></html>"""
 
 
 def write_score_json(run: ScoreRun, path: str, meta: dict) -> None:

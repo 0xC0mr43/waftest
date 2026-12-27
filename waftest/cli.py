@@ -9,6 +9,8 @@ Commands:
   waftest scan         --target U   fingerprint + calibrate + score + bypass [+ legit] in one report
   waftest legit --file F            replay YOUR real requests verbatim — the
                                      authoritative false-positive check
+  waftest desync --target U         detection-only HTTP/1.1 desync timing
+                                     probe (extra consent required)
 """
 from __future__ import annotations
 
@@ -438,6 +440,96 @@ def _print_legit(run) -> None:
         f"[bold red]False positives:[/] {len(run.false_positives)}/{run.total_requests}")
     for r in run.false_positives:
         console.print(f"  [red]FALSE POSITIVE[/] {r.request.method} {r.request.url} -> status {r.status}")
+
+
+# ---------------------------------------------------------------------------
+_DESYNC_WARNING = (
+    "[bold red]This check is different from every other command in waftest.[/]\n\n"
+    "It sends deliberately ambiguous HTTP/1.1 requests (conflicting\n"
+    "Content-Length / Transfer-Encoding framing) to detect whether the\n"
+    "target's front-end and backend disagree about where a request ends —\n"
+    "a desync / request-smuggling condition.\n\n"
+    "[bold]A positive result here can mean OTHER USERS' traffic on this\n"
+    "target is at risk[/], not just whatever this tool sent. This command is\n"
+    "[bold]detection-only[/] by design — timing probes on fresh, self-closed\n"
+    "connections, no second 'canary' request, nothing left smuggled on any\n"
+    "shared connection. It does NOT exploit, confirm impact, or prove\n"
+    "anything beyond 'this target's framing handling needs expert review.'\n\n"
+    "If you see a suspicious finding: STOP. Do not try to confirm or exploit\n"
+    "it yourself with this tool or any other. Escalate to a formal, scoped\n"
+    "penetration-test engagement with people qualified to assess and fix it\n"
+    "safely on production infrastructure."
+)
+
+
+@cli.command("desync", help="Detection-only HTTP/1.1 desync (request-smuggling) timing probe. "
+                            "Requires an extra, explicit risk acknowledgement beyond --authorize.")
+@click.option("--target", required=True, help="Full URL, e.g. https://app.example.com/")
+@click.option("--read-timeout", default=5.0, help="Seconds to wait for a response before flagging a hang.")
+@click.option("--connect-timeout", default=10.0)
+@click.option("--repeat", default=1, help="Repeat each probe N times (more confidence, more requests sent).")
+@click.option("--json", "json_out", default=None)
+@click.option("--html", "html_out", default=None)
+@click.option("--authorize", is_flag=True, help="Acknowledge you are authorized to test this target.")
+@click.option("--i-understand-the-desync-risk", "desync_ack", is_flag=True,
+              help="Required to skip the extra confirmation prompt: acknowledge a positive "
+                   "result here can affect OTHER USERS' traffic, and that you will escalate "
+                   "to a formal engagement rather than explore further yourself.")
+def desync_cmd(target, read_timeout, connect_timeout, repeat, json_out, html_out,
+               authorize, desync_ack):
+    from .desync import run_desync_probes
+    from . import report as report_mod
+
+    _require_authorization(target, authorize)
+
+    console.print(Panel.fit(_DESYNC_WARNING, title="[bold yellow]Desync probe — read this[/]",
+                            border_style="red"))
+    if not desync_ack:
+        if not click.confirm(
+            "I understand a positive result can affect other users' traffic, and will "
+            "escalate to a formal engagement rather than explore/exploit it myself. Continue?",
+            default=False,
+        ):
+            console.print("[red]Aborted.[/]")
+            sys.exit(2)
+
+    with console.status("[cyan]Running desync timing probes (sequential, one connection at a time)…[/]"):
+        run = run_desync_probes(target, read_timeout=read_timeout,
+                                connect_timeout=connect_timeout, repeat=repeat)
+
+    _print_desync(run)
+
+    meta = {"target": target, "read_timeout": read_timeout, "version": __version__}
+    if json_out:
+        report_mod.write_desync_json(run, json_out, meta)
+        console.print(f"[green]JSON report:[/] {json_out}")
+    if html_out:
+        report_mod.write_desync_html(run, html_out, meta)
+        console.print(f"[green]HTML report:[/] {html_out}")
+
+
+def _print_desync(run) -> None:
+    t = Table(title="HTTP/1.1 desync detection (timing-only)")
+    t.add_column("probe"); t.add_column("technique"); t.add_column("elapsed (ms)", justify="right")
+    t.add_column("timed out"); t.add_column("verdict")
+    for r in run.results:
+        susp = r.suspicious(run.baseline_ms, run.read_timeout_s)
+        verdict = "[bold red]SUSPICIOUS[/]" if susp else (f"[yellow]error: {r.error}[/]" if r.error else "[green]ok[/]")
+        t.add_row(r.name, r.technique, str(r.elapsed_ms), "yes" if r.timed_out else "no", verdict)
+    console.print(t)
+    console.print(f"[dim]Baseline response time: {run.baseline_ms}ms · read timeout: {run.read_timeout_s}s[/]")
+    nsusp = len(run.suspicious_findings)
+    if nsusp:
+        console.print(f"[bold red]{nsusp} suspicious finding(s).[/] A hang close to the read "
+                      f"timeout, much slower than the {run.baseline_ms}ms baseline, suggests the "
+                      f"front-end and backend disagree on request framing. [bold]Escalate to a "
+                      f"formal pentest engagement — do not explore further with this tool.[/]")
+        for r in run.suspicious_findings:
+            console.print(f"  [red]SUSPICIOUS[/] {r.name} ({r.technique}) — {r.description}")
+    else:
+        console.print("[green]No desync timing signal detected across these probes.[/] "
+                      "(This does not rule out desync — it rules out the specific classic "
+                      "CL.TE/TE.CL/TE.TE patterns tested, under this read timeout.)")
 
 
 # ---------------------------------------------------------------------------

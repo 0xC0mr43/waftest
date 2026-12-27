@@ -30,6 +30,7 @@ copy-pasteable `curl` to reproduce it, so your team can fix the rule.
 | Per-finding curl repro | ✅ | ❌ | — | ❌ | ❌ |
 | JSON / HTML report | ✅ | ✅ | ❌ | ❌ | ❌ |
 | CI gating (`--fail-on-bypass`) | ✅ | partial | ❌ | ❌ | ❌ |
+| **Replays YOUR real traffic for false positives** | ✅ (`legit`, + Postman import) | ❌ (synthetic only) | ❌ | ❌ | ❌ |
 
 ## Install
 
@@ -66,6 +67,10 @@ waftest score --target https://app.example.com/search --param q --authorize
 # 6. Everything in one pass -> single combined report
 waftest scan --target https://app.example.com/search --param q --authorize \
     --html scan.html --json scan.json
+
+# 7. The authoritative false-positive check: replay YOUR real API requests
+waftest legit --file my_real_requests.yaml --target https://app.example.com \
+    --authorize --html legit.html --json legit.json
 ```
 
 ### `score` and `scan`
@@ -97,12 +102,16 @@ waftest bypass --target http://127.0.0.1:8080/search --authorize --limit 10
 4. **Report** — console summary + optional JSON/HTML, each finding with a curl.
 
 **Building blocks** (`waftest list` prints the live set):
-- **Categories (21, ~4,100 payloads):** xss, sqli, rce, lfi, traversal, xxe,
+- **Attack categories (19, ~4,100 payloads):** xss, sqli, rce, lfi, traversal, xxe,
   ssti, ssrf, nosqli, crlf, ldapi, xpath, redirect, graphql, headerinj, jwt,
   deserialization, prototype (prototype pollution), smuggling (request
-  smuggling) — plus a `benign` false-positive set and a `bot` scanner/automation
-  agent set. Drawn from PayloadsAllTheThings, SecLists, OWASP, sqlmap, FuzzDB,
+  smuggling). Drawn from PayloadsAllTheThings, SecLists, OWASP, sqlmap, FuzzDB,
   PortSwigger/HackTricks and crafted variants.
+- **Benign/false-positive corpus (~300 payloads, 4 files merged automatically):**
+  `benign` (generic legitimate text), `benign_api` (JSON/GraphQL/XML/multipart
+  shapes), `benign_unicode` (international scripts, emoji, normalization edge
+  cases), `benign_web` (redirects, real browser UAs, cookies, JWT-shaped
+  tokens). Plus a `bot` scanner/automation-agent set for `--bot`.
 - **Encoders (12):** plain, url, url_double, url_all, base64, base64_flat, html_entity, html_dec, html_hex, unicode_js, unicode_css, utf16_overlong_url.
 - **Transforms (27):** SQL comment/keyword-split, XSS case/comment-split, RCE
   `${IFS}`/quote-insertion, LFI nested/double-encode traversal, redirect
@@ -192,6 +201,46 @@ for `429`/`503`: `--workers 50 --rate-delay 0`. (JS challenges / CAPTCHA /
 TLS-fingerprint defenses need a real browser and are out of scope for an HTTP
 CLI.)
 
+## Ensuring the WAF doesn't block legitimate traffic (post-implementation check)
+
+Catching attacks is only half the job — a WAF that also breaks real users is a
+regression, not a win. waftest checks this **two ways**, because there is no
+published standard false-positive corpus (confirmed against OWASP CRS's own
+guidance: *"build your own corpus of legitimate traffic from your application
+and replay it"* — see [coreruleset.org](https://coreruleset.org/docs/concepts/false_positives_tuning)):
+
+1. **Synthetic false-positive battery** (`score`/`scan`, automatic) — ~300
+   generic-but-realistic legitimate inputs (names with apostrophes, SQL-keyword
+   prose, emails, JSON/GraphQL/XML bodies, international Unicode text and
+   scripts, emoji, legitimate redirects/headers/cookies/JWT-shaped tokens, real
+   browser User-Agents) split across `benign.yaml`, `benign_api.yaml`,
+   `benign_unicode.yaml`, `benign_web.yaml` — reported as the **true-negative
+   rate**. Good for a first-pass, generic sanity check on *any* target.
+
+2. **`waftest legit` — the authoritative check.** Generic strings can't prove
+   *your* app still works. `legit` replays **your own real API requests**
+   verbatim (no mutation, no injection-point wrapping — exactly as your app
+   sends them) and reports every one the WAF blocked as an unambiguous false
+   positive, with status code and a report row.
+
+```bash
+waftest legit --file my_real_requests.yaml --target https://staging.yourapp.com \
+    --header "Authorization: Bearer <test-token>" --authorize \
+    --html legit.html --json legit.json --fail-on-block   # CI gate
+```
+
+Input is a simple YAML/JSON list of `{name, method, url, headers, json/data/content/files}`
+— see `examples/legit_requests.example.yaml` — **or point `--file` straight at
+a Postman Collection v2 export** (auto-detected; folders are flattened, `raw`
+JSON bodies and `urlencoded`/`formdata` bodies are converted automatically).
+Building the file from your own real traffic (export your Postman collection,
+your e2e-test fixtures, or a HAR-to-Postman conversion) is what makes this
+check trustworthy for *your* environment specifically, not a generic guess.
+
+`scan` can run this as an optional 5th phase: add `--legit-file my_real_requests.yaml`
+to fold the real-traffic check into the single combined report, and
+`--fail-on-block` to gate CI on it alongside `--fail-on-bypass`.
+
 ## Safety & scope
 
 - Requires explicit authorization acknowledgement before sending traffic.
@@ -204,9 +253,13 @@ CLI.)
 - [x] `score` command: GoTestWAF-style true-positive / false-positive efficacy
       score using the benign corpus.
 - [x] `scan`: fingerprint + calibrate + score + bypass in one report.
+- [x] Expanded, categorized benign corpus (API-shaped, Unicode/international, web).
+- [x] `legit` command: verbatim replay of real API requests (+ Postman import)
+      as the authoritative false-positive check; optional 5th phase in `scan`.
 - [ ] SARIF output for code-scanning dashboards.
-- [ ] OpenAPI-spec driven request templates.
+- [ ] OpenAPI-spec driven request templates (auto-build `legit` files from a spec).
 - [ ] Raw-request / multipart / XML body placeholders.
+- [ ] HAR file import for `legit` (alongside Postman).
 
 ## License
 

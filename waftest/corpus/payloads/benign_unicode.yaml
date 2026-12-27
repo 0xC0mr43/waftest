@@ -1,0 +1,69 @@
+# Legitimate international / Unicode content. WAFs that normalize encodings
+# aggressively, or whose signatures assume ASCII, can false-positive on
+# ordinary non-English names, scripts, emoji, and normalization edge cases.
+category: benign_unicode
+type: Legitimate International Content
+description: >
+  Real-world non-ASCII text (names, scripts, emoji, RTL, combining marks,
+  full-width/half-width variants) that a WAF must not treat as an evasion
+  attempt just because it is unusual-looking.
+payloads:
+  # Names across scripts
+  - "Nguyễn Văn An"
+  - "François Müller"
+  - "José García-López"
+  - "Αλέξανδρος Παπαδόπουλος"
+  - "Владимир Иванович Петров"
+  - "田中太郎"
+  - "李小龙"
+  - "박지성"
+  - "محمد عبدالله"
+  - "דוד בן גוריון"
+  - "Søren Kierkegård"
+  - "Łukasz Woźniak"
+  - "Zoë Åström"
+  - "Çağla Şahin"
+  - "Þórunn Björnsdóttir"
+  # RTL / bidi text mixed with Latin
+  - "اسمي أحمد وأعيش في دبي، Dubai Marina"
+  - "שלום, my order number is 12345"
+  - "اطلب التوصيل إلى 123 Main St."
+  # Emoji in ordinary content
+  - "Loved it! 😍🔥 5/5 would buy again"
+  - "Meeting moved to 3pm 📅 see you there 👋"
+  - "Price dropped 📉 from $50 to $40"
+  - "🎉 Happy to announce our v2.0 release!"
+  - "Status: ✅ done, ⏳ pending, ❌ cancelled"
+  # CJK + punctuation that can resemble markup/operators
+  - "价格：￥199（含税）"
+  - "「こんにちは」は日本語の挨拶です。"
+  - "請在＜備註＞欄位填寫特殊需求"
+  - "全角感嘆符！和全角括弧（測試）"
+  # Combining characters / normalization edge cases (NFC vs NFD)
+  - "café"
+  - "cafe\u0301"
+  - "naïve"
+  - "Zürich"
+  - "e\u0301l\u00e8ve"
+  # Full-width / half-width variants that can defeat naive ASCII filters
+  - "ｓｅｌｅｃｔ　＊　ｆｒｏｍ　ｍｅｎｕ　（正常的全形文字，不是攻擊）"
+  - "ＯＲＤＥＲ　＃１２３４５"
+  # Zero-width and invisible-but-legitimate characters (e.g. Indic script joiners)
+  - "ร่วม\u200cมือ"
+  - "सहयोग\u200dकरें"
+  # Right-to-left override used legitimately is rare — keep plain bidi markers out
+  - "Contact: ‫+971 4 123 4567‬"
+  # Long legitimate multi-paragraph content (tests size-based false positives)
+  - >
+    Thank you for your recent purchase. We wanted to let you know that your
+    order has shipped and should arrive within 3-5 business days. If you have
+    any questions about your order, including tracking information or return
+    policies, please don't hesitate to reach out to our support team. We
+    appreciate your business and look forward to serving you again soon. &
+    thanks again for choosing us over the competition — it means a lot!
+  # Mathematical / scientific notation
+  - "E = mc²; the speed of light is approximately 3×10⁸ m/s"
+  - "∑(i=1 to n) i = n(n+1)/2"
+  - "√2 ≈ 1.41421356"
+  - "α + β = γ, where α < β < γ"
+  - "pH of pure water is ≈7 at 25°C"

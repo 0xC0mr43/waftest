@@ -1,0 +1,56 @@
+# Legitimate API-shaped traffic: nested JSON, arrays, GraphQL, XML/SOAP, and
+# multipart content that WAF rules tuned on flat query strings sometimes
+# false-positive on when it appears inside a real request body.
+category: benign_api
+type: Legitimate API Traffic
+description: >
+  Legitimate JSON/XML/GraphQL/multipart bodies, shaped like real API traffic,
+  that superficially resemble injection but are ordinary application data.
+  Merged into the overall benign/false-positive battery via load_benign().
+payloads:
+  # Nested JSON bodies with keys/values that look "suspicious" out of context
+  - "{\"user\": {\"name\": \"O'Brien\", \"bio\": \"I <3 SQL and semicolons; it's my job.\"}}"
+  - '{"filter": {"price": {"$gte": 10, "$lte": 100}}, "sort": "-created_at"}'
+  - '{"query": {"and": [{"status": "active"}, {"role": {"in": ["admin", "editor"]}}]}}'
+  - "{\"items\": [{\"sku\": \"A-1-test\"}, {\"sku\": \"B-2--test\"}], \"note\": \"legacy SKU format with dashes\"}"
+  - '{"comment": "<p>Great product! Would buy <b>again</b>.</p>", "rating": 5}'
+  - '{"redirect_to": "/dashboard?tab=settings&from=onboarding"}'
+  - '{"script_name": "nightly_backup.sh", "owner": "ops-team"}'
+  - '{"template": "Hello {{name}}, your order #{{id}} shipped."}'
+  - '{"path": "reports/2024/q4/summary.csv", "size_bytes": 20480}'
+  - '{"config": {"timeout_ms": 3000, "retries": 3, "endpoint": "https://api.internal.example.com/v2/orders"}}'
+  - '{"webhook_url": "https://hooks.example.com/services/T000/B000/XXXX"}'
+  - '{"metadata": {"source": "mobile-app", "app_version": "4.12.0", "locale": "en-US"}}'
+  - '{"search_params": {"q": "laptop OR tablet", "category": "electronics"}}'
+  - "{\"address\": {\"line1\": \"10 Downing Street\", \"line2\": \"Flat 2/3\", \"postcode\": \"SW1A 2AA\"}}"
+  - '{"html_snippet": "<div class=\"card\"><span>50% off</span></div>"}'
+  - '{"regex_hint": "^[a-zA-Z0-9_-]{3,16}$", "field": "username"}'
+  # JSON arrays of otherwise-ordinary values
+  - '{"tags": ["sale", "clearance", "drop-ship"]}'
+  - '{"ids": [1, 2, 3, 4, 5]}'
+  - '{"emails": ["a@example.com", "b+test@example.co.uk"]}'
+  # GraphQL queries real clients send
+  - 'query { user(id: "42") { name email roles } }'
+  - 'mutation { updateOrder(input: {id: "9", status: "SHIPPED"}) { id status } }'
+  - 'query SearchProducts($q: String!) { search(query: $q, limit: 20) { id name price } }'
+  - '{"query": "query { products(filter: {price_lt: 100, in_stock: true}) { id name } }", "variables": {}}'
+  # XML / SOAP bodies with ordinary (non-external) entities and markup
+  - "<order><id>4471</id><customer>O'Brien &amp; Sons</customer></order>"
+  - '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><GetPrice><item>pen</item></GetPrice></soap:Body></soap:Envelope>'
+  - '<note><to>Jane</to><from>Jack</from><body>Meeting at 3 &amp; 4 PM</body></note>'
+  - '<config version="1.0"><setting name="timeout" value="30"/></config>'
+  # Multipart / file-upload field values
+  - 'profile_photo_final_v3 (1).jpg'
+  - 'resume_2024.pdf'
+  - 'export-2024-11-15T08-45-00.csv'
+  - 'invoice_#4471_final.xlsx'
+  - 'application/pdf'
+  - 'multipart boundary test; filename="normal_report.docx"'
+  # Pagination / sort / filter query shapes
+  - 'sort=-created_at&filter[status]=active&page[size]=50&page[number]=2'
+  - 'fields=id,name,email&include=orders,addresses'
+  - 'where=price<100 and in_stock=true'
+  # Legit "looks like" prototype-pollution keys used as ordinary field names
+  - '{"class_name": "Rectangle", "constructor_args": [10, 20]}'
+  - '{"__typename": "Product", "__v": 3}'
+  - '{"proto": "https", "origin": "example.com"}'

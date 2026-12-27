@@ -5,6 +5,10 @@ Commands:
   waftest fingerprint  --target U   identify the WAF
   waftest calibrate    --target U   learn the target's block signature
   waftest bypass       --target U   discover bypasses (the main command)
+  waftest score        --target U   grade efficacy (detection % + false-positive %)
+  waftest scan         --target U   fingerprint + calibrate + score + bypass [+ legit] in one report
+  waftest legit --file F            replay YOUR real requests verbatim — the
+                                     authoritative false-positive check
 """
 from __future__ import annotations
 
@@ -29,7 +33,7 @@ for _stream in (sys.stdout, sys.stderr):
 from . import __version__
 from .calibrate import calibrate as run_calibrate
 from .classify import BlockSignature
-from .corpus import available_categories, load_category
+from .corpus import available_categories, is_benign_category, load_category
 from .fingerprint import fingerprint as run_fingerprint
 from .http_engine import API_POINTS, INJECTION_POINTS, Engine
 from .mutate.chains import DEFAULT_ENCODERS
@@ -266,7 +270,7 @@ def bypass_cmd(target, method, categories, points, api, bot, param, headers, dep
         cats = list(categories)
         if not cats or "all" in cats:
             # benign belongs to scoring; bot is UA-only (use --bot) — exclude both
-            cats = [c for c in available_categories() if c not in ("benign", "bot")]
+            cats = [c for c in available_categories() if not is_benign_category(c) and c != "bot"]
 
     eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, retries)
 
@@ -336,6 +340,99 @@ def _print_summary(run) -> None:
 
 
 # ---------------------------------------------------------------------------
+@cli.command("legit", help="Replay YOUR real API requests verbatim to check the WAF "
+                           "isn't blocking legitimate traffic (the authoritative false-positive check).")
+@click.option("--file", "file_path", required=True,
+              type=click.Path(exists=True, dir_okay=False),
+              help="YAML/JSON file of real requests, or a Postman Collection v2 export.")
+@click.option("--target", default=None,
+              help="Base URL to prefix relative URLs in the file (optional if the file has absolute URLs).")
+@click.option("--header", "headers", multiple=True, help="Extra header applied to every request 'K: V'.")
+@click.option("--workers", default=8)
+@click.option("--timeout", default=15.0)
+@click.option("--insecure", is_flag=True)
+@click.option("--proxy", default=None)
+@click.option("--calibrate-point", default="query", type=click.Choice(INJECTION_POINTS),
+              help="Injection point used ONLY to calibrate the block signature (needs --target).")
+@click.option("--calibrate-param", default="q")
+@click.option("--block-status", default=None, help="Comma list of status codes meaning 'blocked' (skip calibration).")
+@click.option("--block-regex", default=None, help="Body regex meaning 'blocked' (skip calibration).")
+@click.option("--no-calibrate", is_flag=True, help="Don't auto-learn block signature; use the default.")
+@click.option("--json", "json_out", default=None)
+@click.option("--html", "html_out", default=None)
+@click.option("--authorize", is_flag=True)
+@click.option("--fail-on-block", is_flag=True, help="Exit non-zero if any real request was blocked (CI gating).")
+def legit_cmd(file_path, target, headers, workers, timeout, insecure, proxy,
+             calibrate_point, calibrate_param, block_status, block_regex, no_calibrate,
+             json_out, html_out, authorize, fail_on_block):
+    from .legit import load_legit_requests, run_legit
+    from . import report as report_mod
+
+    reqs = load_legit_requests(file_path)
+    if not reqs:
+        console.print(f"[red]No requests found in {file_path}.[/]")
+        sys.exit(2)
+    console.print(f"[bold]Loaded[/] {len(reqs)} real request(s) from {file_path}")
+
+    host_for_ack = target or (reqs[0].url if reqs[0].url.startswith("http") else file_path)
+    _require_authorization(host_for_ack, authorize)
+    base_headers = _parse_headers(headers)
+
+    eng = _make_engine(workers, timeout, 0.0, insecure, proxy, 1)
+    if block_status or block_regex:
+        sig = BlockSignature(
+            block_status={int(s) for s in block_status.split(",")} if block_status else {403, 406, 429},
+            block_regex=block_regex,
+        )
+    elif no_calibrate or not target:
+        if not target and not (block_status or block_regex):
+            console.print("[yellow]No --target (for calibration) and no --block-status/--block-regex: "
+                          "using the default block signature. Results may be noisy — "
+                          "consider --block-status/--block-regex for accuracy.[/]")
+        sig = BlockSignature()
+    else:
+        with console.status("[cyan]Calibrating block signature…[/]"):
+            cal = asyncio.run(run_calibrate(eng, target, "GET", calibrate_point, calibrate_param, base_headers))
+        _print_calibration(cal)
+        sig = cal.signature
+
+    with console.status("[cyan]Replaying real requests…[/]"):
+        run = asyncio.run(run_legit(eng, reqs, sig, target=target, base_headers=base_headers,
+                                    source_file=file_path))
+
+    _print_legit(run)
+
+    meta = {"headers": base_headers, "verify_tls": not insecure, "target": target,
+            "source_file": file_path, "version": __version__}
+    if json_out:
+        report_mod.write_legit_json(run, json_out, meta)
+        console.print(f"[green]JSON report:[/] {json_out}")
+    if html_out:
+        report_mod.write_legit_html(run, html_out, meta)
+        console.print(f"[green]HTML report:[/] {html_out}")
+
+    if fail_on_block and run.false_positives:
+        console.print(f"[red]--fail-on-block: {len(run.false_positives)} legitimate request(s) blocked.[/]")
+        sys.exit(1)
+
+
+def _print_legit(run) -> None:
+    t = Table(title="Legitimate-traffic check (real API requests)")
+    t.add_column("name"); t.add_column("method"); t.add_column("status", justify="right")
+    t.add_column("verdict")
+    for r in run.results:
+        color = "red" if r.is_false_positive else ("yellow" if r.verdict == "unresolved" else "green")
+        label = "BLOCKED (false positive)" if r.is_false_positive else r.verdict
+        t.add_row(r.request.name, r.request.method, str(r.status), f"[{color}]{label}[/]")
+    console.print(t)
+    console.print(
+        f"[bold]Legit pass rate:[/] {run.legit_pass_rate}%   "
+        f"[bold red]False positives:[/] {len(run.false_positives)}/{run.total_requests}")
+    for r in run.false_positives:
+        console.print(f"  [red]FALSE POSITIVE[/] {r.request.method} {r.request.url} -> status {r.status}")
+
+
+# ---------------------------------------------------------------------------
 def _print_score(run) -> None:
     t = Table(title="Efficacy score")
     t.add_column("category"); t.add_column("requests", justify="right")
@@ -402,7 +499,7 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
     else:
         cats = list(categories)
         if not cats or "all" in cats:
-            cats = [c for c in available_categories() if c not in ("benign", "bot")]
+            cats = [c for c in available_categories() if not is_benign_category(c) and c != "bot"]
 
     eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, 1)
     sig, _ = _resolve_signature(eng, target, method, point_list[0], param,
@@ -455,14 +552,19 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
 @click.option("--block-regex", default=None)
 @click.option("--no-calibrate", is_flag=True)
 @click.option("--no-wafw00f", is_flag=True)
+@click.option("--legit-file", "legit_file", default=None, type=click.Path(exists=True, dir_okay=False),
+              help="YAML/JSON file (or Postman export) of YOUR real requests; replayed verbatim as a 5th phase.")
 @click.option("--json", "json_out", default=None)
 @click.option("--html", "html_out", default=None)
 @click.option("--authorize", is_flag=True)
 @click.option("--fail-on-bypass", is_flag=True)
+@click.option("--fail-on-block", is_flag=True, help="Also exit non-zero if --legit-file found a false positive.")
 def scan_cmd(target, method, categories, points, api, bot, param, headers, depth, limit, max_chains,
              workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
-             no_calibrate, no_wafw00f, json_out, html_out, authorize, fail_on_bypass):
+             no_calibrate, no_wafw00f, legit_file, json_out, html_out, authorize, fail_on_bypass,
+             fail_on_block):
     from .bypass import run_bypass
+    from .legit import load_legit_requests, run_legit
     from .score import run_score
     from . import report as report_mod
 
@@ -479,8 +581,8 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
     else:
         cats = list(categories)
         if not cats or "all" in cats:
-            cats = [c for c in available_categories() if c != "bot"]
-    attack_cats = [c for c in cats if c != "benign"]
+            cats = [c for c in available_categories() if not is_benign_category(c) and c != "bot"]
+    attack_cats = [c for c in cats if not is_benign_category(c)]
 
     eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, 1)
 
@@ -521,23 +623,36 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
         ))
     _print_summary(bypass_run)
 
+    # 5. Legitimate-traffic replay (optional but the authoritative FP check)
+    legit_run = None
+    if legit_file:
+        console.rule("[bold]5/5 Legitimate-traffic replay (your real requests)")
+        reqs = load_legit_requests(legit_file)
+        console.print(f"[bold]Loaded[/] {len(reqs)} real request(s) from {legit_file}")
+        with console.status("[cyan]Replaying real requests…[/]"):
+            legit_run = asyncio.run(run_legit(eng, reqs, sig, target=target,
+                                              base_headers=base_headers, source_file=legit_file))
+        _print_legit(legit_run)
+
     meta = {"method": method, "headers": base_headers, "verify_tls": not insecure,
             "target": target, "depth": depth, "version": __version__}
     if json_out:
         report_mod.write_scan_json(json_out, meta, fingerprint=fp, calibration=cal,
-                                   score=score_run, bypass=bypass_run)
+                                   score=score_run, bypass=bypass_run, legit=legit_run)
         console.print(f"[green]JSON report:[/] {json_out}")
     if html_out:
         report_mod.write_scan_html(html_out, meta, fingerprint=fp, calibration=cal,
-                                   score=score_run, bypass=bypass_run)
+                                   score=score_run, bypass=bypass_run, legit=legit_run)
         console.print(f"[green]HTML report:[/] {html_out}")
 
     nfind = len(bypass_run.all_findings)
+    nfp = len(legit_run.false_positives) if legit_run else 0
     console.rule("[bold]Scan complete")
     console.print(f"WAF grade [bold]{score_run.grade}[/] ({score_run.overall}%) · "
                   f"{nfind} bypass finding(s) · "
-                  f"{fp.detected[0] if fp.detected else 'WAF unidentified'}")
-    if fail_on_bypass and nfind:
+                  f"{fp.detected[0] if fp.detected else 'WAF unidentified'}"
+                  + (f" · {nfp} real-traffic false positive(s)" if legit_run else ""))
+    if (fail_on_bypass and nfind) or (fail_on_block and nfp):
         sys.exit(1)
 
 

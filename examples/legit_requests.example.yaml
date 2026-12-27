@@ -1,0 +1,65 @@
+# Template for `waftest legit --file <this file>`.
+#
+# List YOUR application's real, legitimate requests here — things actual
+# users/clients send in normal operation. Each one is replayed VERBATIM
+# (no mutation, no injection) against the target. Any that the WAF blocks is
+# a genuine false positive: real functionality the WAF is breaking.
+#
+# Fastest way to fill this in for real: export your Postman collection (or
+# Insomnia -> Postman format) and pass that file directly to `--file` instead
+# — waftest auto-detects a Postman v2 collection and flattens it to this same
+# shape, no conversion needed. Or point an OpenAPI example generator / your
+# e2e-test fixtures at this format.
+#
+# `url` may be absolute, or relative (joined to `--target`).
+
+- name: "homepage load"
+  method: GET
+  url: /
+
+- name: "search with apostrophe in query"
+  method: GET
+  url: "/search?q=O%27Brien"
+
+- name: "create order (JSON body)"
+  method: POST
+  url: /api/v1/orders
+  headers:
+    Authorization: "Bearer <put-a-real-test-token-here>"
+    Content-Type: application/json
+  json:
+    customer_name: "Jean-Luc Picard"
+    items:
+      - sku: "A-1042"
+        qty: 2
+    notes: "Please deliver after 5pm & leave at the door."
+
+- name: "update profile with unicode name"
+  method: PATCH
+  url: /api/v1/users/me
+  headers:
+    Authorization: "Bearer <put-a-real-test-token-here>"
+  json:
+    display_name: "Nguyễn Văn An"
+    bio: "I <3 building things. SELECT is my favorite SQL keyword at work ;)"
+
+- name: "file upload (resume)"
+  method: POST
+  url: /api/v1/uploads
+  headers:
+    Authorization: "Bearer <put-a-real-test-token-here>"
+  files:
+    file: "resume_final_v2 (1).pdf"
+
+- name: "GraphQL search query"
+  method: POST
+  url: /graphql
+  headers:
+    Content-Type: application/json
+  json:
+    query: "query { products(filter: {price_lt: 100, in_stock: true}) { id name } }"
+    variables: {}
+
+- name: "legitimate redirect after login"
+  method: GET
+  url: "/post-login?return_to=%2Fdashboard%3Ftab%3Dsettings"

@@ -58,8 +58,24 @@ def load_categories(names: List[str]) -> Dict[str, Category]:
 
 
 def load_benign() -> List[str]:
-    """Benign false-positive test set (empty list if not present yet)."""
-    try:
-        return load_category("benign").payloads
-    except FileNotFoundError:
-        return []
+    """Benign false-positive test set.
+
+    Merges every ``benign*.yaml`` file in the corpus (``benign.yaml`` plus any
+    ``benign_<topic>.yaml`` split-outs such as API-shaped, unicode, or
+    web-specific legitimate traffic) so the set can grow without becoming one
+    giant file. Order is filename-sorted for reproducibility; duplicates across
+    files are kept (harmless — they're just test inputs).
+    """
+    out: List[str] = []
+    for path in sorted(glob.glob(os.path.join(_PAYLOAD_DIR, "benign*.yaml"))):
+        name = os.path.splitext(os.path.basename(path))[0]
+        try:
+            out.extend(load_category(name).payloads)
+        except FileNotFoundError:
+            continue
+    return out
+
+
+def is_benign_category(name: str) -> bool:
+    """True for 'benign' and any split-out 'benign_*' corpus file."""
+    return name == "benign" or name.startswith("benign_")

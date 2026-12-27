@@ -9,6 +9,7 @@ from typing import Dict, Optional
 
 from ..bypass import BypassRun, Finding
 from ..http_engine import build_request
+from ..legit import LegitRun
 from ..score import ScoreRun
 
 
@@ -146,6 +147,92 @@ def score_to_dict(run: ScoreRun) -> dict:
     }
 
 
+def legit_to_dict(run: LegitRun) -> dict:
+    return {
+        "target": run.target,
+        "source_file": run.source_file,
+        "total_requests": run.total_requests,
+        "legit_pass_rate": run.legit_pass_rate,
+        "false_positive_rate": run.false_positive_rate,
+        "false_positive_count": len(run.false_positives),
+        "unresolved_count": len(run.unresolved),
+        "false_positives": [
+            {
+                "name": r.request.name,
+                "method": r.request.method,
+                "url": r.request.url,
+                "status": r.status,
+                "description": r.request.description,
+                "body_snippet": r.body_snippet,
+            }
+            for r in run.false_positives
+        ],
+        "unresolved": [
+            {"name": r.request.name, "method": r.request.method, "url": r.request.url,
+             "status": r.status, "error": r.error}
+            for r in run.unresolved
+        ],
+    }
+
+
+def write_legit_json(run: LegitRun, path: str, meta: dict) -> None:
+    data = {
+        "tool": "waftest",
+        "report": "legit",
+        "generated": datetime.utcnow().isoformat() + "Z",
+        "meta": meta,
+        "legit": legit_to_dict(run),
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+
+
+def write_legit_html(run: LegitRun, path: str, meta: dict) -> None:
+    rows = []
+    for r in run.results:
+        cls = "fp" if r.is_false_positive else ("unresolved" if r.verdict == "unresolved" else "ok")
+        label = {"blocked": "BLOCKED (false positive!)", "passed": "passed",
+                  "unresolved": "unresolved"}[r.verdict]
+        rows.append(
+            "<tr class='{cls}'><td>{name}</td><td>{method}</td><td><code>{url}</code></td>"
+            "<td>{status}</td><td>{label}</td></tr>".format(
+                cls=cls, name=_html.escape(r.request.name), method=r.request.method,
+                url=_html.escape(r.request.url), status=r.status, label=label,
+            )
+        )
+    doc = _LEGIT_TMPL.format(
+        target=_html.escape(run.target or "(per-request URLs)"),
+        source=_html.escape(run.source_file),
+        generated=datetime.utcnow().isoformat() + "Z",
+        total=run.total_requests,
+        fp=len(run.false_positives),
+        rate=run.legit_pass_rate,
+        rows="".join(rows) or "<tr><td colspan=5>No requests in file.</td></tr>",
+    )
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(doc)
+
+
+_LEGIT_TMPL = """<!doctype html><html><head><meta charset="utf-8">
+<title>waftest legit-traffic report — {target}</title><style>
+body{{font:14px/1.5 system-ui,Segoe UI,Arial;margin:2rem;color:#111;background:#fafafa}}
+h1{{font-size:1.4rem}} table{{border-collapse:collapse;width:100%;margin:1rem 0;background:#fff}}
+th,td{{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}
+th{{background:#f0f0f0}} code{{background:#f4f4f4;padding:1px 4px;border-radius:3px;word-break:break-all}}
+tr.fp{{background:#fde8e8}} tr.fp td:last-child{{color:#b00020;font-weight:700}}
+tr.unresolved{{background:#fff8e1}} .meta{{color:#555}}
+.rate{{font-size:1.3rem;font-weight:700}}</style></head><body>
+<h1>waftest — legitimate-traffic false-positive report</h1>
+<p class="meta">Target: <b>{target}</b> &middot; Source file: <code>{source}</code><br>
+Generated: {generated} &middot; Total requests: {total}</p>
+<p class="rate">Legit pass rate: {rate}% &middot; False positives: <span style="color:#b00020">{fp}</span></p>
+<table><tr><th>Name</th><th>Method</th><th>URL</th><th>Status</th><th>Verdict</th></tr>
+{rows}</table>
+<p class="meta">Every row marked BLOCKED is a real request your application
+accepts that the WAF rejected — a genuine false positive to fix, not a
+synthetic test.</p></body></html>"""
+
+
 def write_score_json(run: ScoreRun, path: str, meta: dict) -> None:
     data = {
         "tool": "waftest",
@@ -159,7 +246,7 @@ def write_score_json(run: ScoreRun, path: str, meta: dict) -> None:
 
 
 def write_scan_json(path: str, meta: dict, *, fingerprint=None, calibration=None,
-                    score=None, bypass: BypassRun = None) -> None:
+                    score=None, bypass: BypassRun = None, legit: LegitRun = None) -> None:
     data = {
         "tool": "waftest",
         "report": "scan",
@@ -199,12 +286,15 @@ def write_scan_json(path: str, meta: dict, *, fingerprint=None, calibration=None
                 for f in bypass.all_findings
             ],
         }
+    if legit is not None:
+        data["legit"] = legit_to_dict(legit)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2)
 
 
 def write_scan_html(path: str, meta: dict, *, fingerprint=None, calibration=None,
-                    score: ScoreRun = None, bypass: BypassRun = None) -> None:
+                    score: ScoreRun = None, bypass: BypassRun = None,
+                    legit: LegitRun = None) -> None:
     target = meta.get("target", "")
     sections = []
 
@@ -249,6 +339,23 @@ def write_scan_html(path: str, meta: dict, *, fingerprint=None, calibration=None
             "<th>Chain</th><th>Reproduce</th></tr>{rows}</table>".format(
                 n=len(bypass.all_findings),
                 rows="".join(brows) or "<tr><td colspan=5>No bypasses found.</td></tr>"))
+
+    if legit is not None:
+        lrows = []
+        for r in legit.results:
+            if not r.is_false_positive:
+                continue
+            lrows.append(
+                "<tr><td>{name}</td><td>{method}</td><td><code>{url}</code></td>"
+                "<td>{status}</td></tr>".format(
+                    name=_html.escape(r.request.name), method=r.request.method,
+                    url=_html.escape(r.request.url), status=r.status))
+        sections.append(
+            "<h2>Legitimate-traffic check ({n} real requests, {rate}% passed)</h2>"
+            "<p class='meta'>False positives — real requests the WAF wrongly blocked:</p>"
+            "<table><tr><th>Name</th><th>Method</th><th>URL</th><th>Status</th></tr>{rows}</table>".format(
+                n=legit.total_requests, rate=legit.legit_pass_rate,
+                rows="".join(lrows) or "<tr><td colspan=4>None — every real request passed.</td></tr>"))
 
     doc = _SCAN_TMPL.format(
         target=_html.escape(target),

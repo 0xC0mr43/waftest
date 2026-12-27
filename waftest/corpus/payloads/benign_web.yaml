@@ -1,0 +1,56 @@
+# Legitimate web-traffic specifics: same-origin/allow-listed redirects, real
+# browser/tooling User-Agents, legitimate cookies/headers, and JWT-shaped
+# (but non-secret) tokens — things a bot/redirect/header rule can
+# over-aggressively flag as malicious.
+category: benign_web
+type: Legitimate Web/HTTP Traffic
+description: >
+  Realistic redirect targets, headers, cookies, and token-shaped strings that
+  legitimate clients send and that a WAF must allow through.
+payloads:
+  # Legitimate same-origin / allow-listed redirects
+  - "/dashboard"
+  - "/account/settings?tab=security"
+  - "https://app.example.com/post-login?return_to=%2Fdashboard"
+  - "/logout?next=/login"
+  - "https://accounts.example.com/oauth/callback?state=abc123&code=xyz"
+  - "/reset-password?token=9f8e7d6c5b4a"
+  # Real browser / legitimate tool User-Agents (should NOT be flagged as bots)
+  - "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+  - "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+  - "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+  - "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+  - "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)"
+  - "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
+  - "Stripe/1.0 (+https://stripe.com/docs/webhooks)"
+  - "GoogleHC/1.0"
+  - "PostmanRuntime/7.36.0"
+  - "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+  # Legitimate Referer / Origin / Accept-Language values
+  - "https://www.google.com/"
+  - "https://app.example.com/search?q=shoes"
+  - "en-US,en;q=0.9,fr;q=0.8"
+  - "https://checkout.stripe.com/"
+  # Legitimate cookies
+  - "session_id=a1b2c3d4e5f6; Path=/; Secure; HttpOnly; SameSite=Lax"
+  - "theme=dark; lang=en-GB"
+  - "cart_id=9f8e7d6c-5b4a-3c2d-1e0f-abcdef123456"
+  # JWT-shaped tokens (structurally valid JWT format, fake/non-secret example
+  # values — only the *shape* matters for WAF testing, not real credentials)
+  - "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.dummysignaturevalue"
+  - "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzY29wZSI6InJlYWQgd3JpdGUifQ.dummy"
+  # Legitimate X-Forwarded-For / CORS preflight style headers
+  - "203.0.113.42"
+  - "10.0.0.5, 203.0.113.42"
+  - "GET, POST, PUT, DELETE, OPTIONS"
+  - "Content-Type, Authorization, X-Requested-With"
+  # CRLF-free but multi-line legitimate textarea content (newlines inside body)
+  - "Dear team,\nPlease review the attached report.\nThanks,\nJane"
+  # Legitimate "wildcard-looking" search/filter input
+  - "80*20 rule explained"
+  - "Model T-1000*"
+  - "price:[50 TO 100]"
+  # Legitimate command-like text in a support ticket / docs context (not executed)
+  - "Run `npm install` then `npm run build` to set up the project."
+  - "The install script calls systemctl restart nginx on deploy."
+  - "docker-compose up -d web db redis"

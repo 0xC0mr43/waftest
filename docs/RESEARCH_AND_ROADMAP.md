@@ -1,0 +1,208 @@
+# waftest — Research Findings & Innovation Roadmap
+
+**Prepared:** 2026-12-27 · **Author:** 0xC0mr4d3 (tooling) / research assist by Claude
+**Scope:** Deep research into the state of the art in WAF bypass discovery and
+false-positive (legitimate-traffic) testing, a gap analysis against waftest's
+current engine, and a prioritized roadmap — what was implemented this pass,
+and what's next with a concrete design for each.
+
+---
+
+## 1. Executive summary
+
+waftest already does something most WAF-testing tools don't: it *discovers*
+bypasses by mutating blocked payloads until one slips through, rather than
+just firing a fixed list and reporting pass/fail. This research pass asked
+two questions:
+
+1. **Can the false-positive side be made authoritative, not just generic?**
+   Answer: yes — there is no published standard false-positive corpus
+   (confirmed directly against OWASP CRS's own documentation), so the
+   authoritative method is to replay the target application's *own* real
+   traffic. Implemented this pass as the new `waftest legit` command.
+2. **Can the bypass-discovery side be made smarter, not just bigger?**
+   Answer: yes — current academic work on adversarial WAF evasion
+   (WAF-A-MoLE) demonstrates that *guided* mutation search massively
+   outperforms blind enumeration. waftest can't safely run a full genetic
+   algorithm against a black-box production WAF (that implies thousands of
+   requests), but it can adopt the same principle cheaply and safely: learn,
+   across runs, which techniques actually work, and try those first.
+   Implemented this pass as the new persistent chain-ranking system.
+
+Beyond those two core upgrades, this research surfaced three specific,
+citable attack-surface gaps in the corpus/engine (Unicode normalization
+mismatch, GraphQL-specific WAF evasion, HTTP/1.1 desync) and one defensive
+technology waftest cannot currently test against (TLS/JA3-JA4
+fingerprinting) — each assessed below with what was done and what's next.
+
+---
+
+## 2. What was implemented this pass
+
+| Area | Change | Why (research citation) |
+|---|---|---|
+| **False-positive testing** | New `waftest legit` command: verbatim replay of the user's real requests (own YAML/JSON **or direct Postman v2 collection import**, folders flattened, bodies converted automatically) | OWASP CRS: *"you would likely need to build your own corpus of legitimate traffic from your application and replay it"* — [coreruleset.org](https://coreruleset.org/docs/concepts/false_positives_tuning) |
+| **False-positive corpus** | Expanded 176 → ~294 payloads, split into `benign.yaml`, `benign_api.yaml` (JSON/GraphQL/XML/SOAP/multipart shapes), `benign_unicode.yaml` (scripts/emoji/NFC-NFD edge cases), `benign_web.yaml` (redirects/real UAs/cookies/JWT-shaped tokens) | Same false-positive-testing gap, generic layer |
+| **Guided mutation search** | New `waftest/chain_stats.py`: persists which `(category, chain)` combinations have produced bypasses before (`~/.waftest/chain_stats.json`) and reorders future candidate chains to try proven winners first — correctness-preserving (same chains tried, different order), on by default, `--learn/--no-learn` | WAF-A-MoLE (Demetrio, Valenza, Costa, Lagorio, SAC 2020, [arXiv:2001.01952](https://arxiv.org/pdf/2001.01952)): guided mutational fuzzing finds evasions far faster than blind search; its tool docs note blind variants "may take hours" |
+| **Unicode-normalization bypass** | New encoders `homoglyph` (ASCII→Cyrillic/Greek confusable substitution) and `unicode_fullwidth` (ASCII→fullwidth Unicode forms) | jlajara, *Bypass_WAF_Unicode* — demonstrates WAFs that check raw bytes before a backend's NFKC/NFKD normalization step miss attacks hidden in compatibility-equivalent characters; CAPEC-71; OWASP ASVS V1.1.1 (normalize-then-validate) |
+| **GraphQL-specific evasion** | New transforms `graphql_whitespace_vary`, `graphql_alias_wrap`, `graphql_introspection_bypass_char`, `graphql_nested_relocate` | Community/PortSwigger GraphQL WAF-evasion write-ups: signature WAFs match substrings the grammar doesn't care about (whitespace, aliases); introspection blockers keyed on an exact `__schema`/`__type` substring are defeated by inserting a harmless character; several WAAPs inspect only top-level arguments, missing the same value nested in an `input` object — [Invicti](https://www.invicti.com/blog/web-security/graphql-security-testing-checklist), [dev.to WAAP-gaps piece](https://dev.to/falconsedge68483/graphql-security-what-waaps-miss-and-how-to-fix-it-1gnj) |
+
+All of the above shipped with tests (62/62 passing) and were smoke-tested
+live against the bundled mock WAF.
+
+---
+
+## 3. Research findings not yet implemented (prioritized roadmap)
+
+### 3.1 HTTP/1.1 desync / request smuggling — highest value, highest risk
+
+**Finding:** James Kettle's 2025 *"HTTP/1.1 Must Die: The Desync Endgame"*
+and 2026 *"HTTP Terminator"* (Black Hat USA / DEF CON) describe this as a
+**protocol-structural flaw, not a bug list** — new classes (0.CL desync,
+Expect-based desync) are still being found, and desync is "still extremely
+prevalent, especially where systems quietly downgrade HTTP/2 to HTTP/1.1
+behind the scenes." Sources:
+[portswigger.net/research/http1-must-die](https://portswigger.net/research/http1-must-die),
+[portswigger.net/research/http-terminator](https://portswigger.net/research/http-terminator).
+
+**Current gap:** waftest's `smuggling` category (107 payloads) tests
+*payload strings that look like* smuggling content through `httpx`, which
+normalizes request framing — it cannot actually desynchronize a connection
+(ambiguous `Content-Length`/`Transfer-Encoding`, malformed chunk sizes,
+raw CRLF injection into the request line). That requires raw-socket control
+over byte-exact framing.
+
+**Why this is deferred, not implemented now:** a real desync probe can
+*disrupt other users' traffic on a shared backend connection* if it
+succeeds — this is qualitatively different from every other check in
+waftest (which only affects the single request/response it sends). It needs
+its own explicit, extra-confirmed opt-in, separate from `--authorize`, and
+should default to the safest class of probe (detection via timing/response
+differential, not exploitation).
+
+**Design sketch for a future `waftest desync` command:**
+1. Raw TCP/TLS socket layer (not httpx) with byte-exact control over
+   headers and body framing — a minimal HTTP/1.1 client.
+2. Start with **detection-only** probes: send a request with an ambiguous
+   `Content-Length: 0\r\nTransfer-Encoding: chunked` pair and a deliberately
+   small extra byte, then send a second, canary request on the *same*
+   connection; a response mismatch (wrong response body returned to the
+   canary) proves desync without needing to actually smuggle a payload.
+3. Gate behind `--i-understand-this-can-affect-other-users` (explicit,
+   separate from `--authorize`) and a hardcoded low concurrency (1 connection
+   at a time, serialized).
+4. Report format: CVE-style classification (CL.TE / TE.CL / TE.TE / 0.CL /
+   Expect-based) with the exact byte sequence sent, per Kettle's taxonomy.
+
+### 3.2 TLS fingerprinting (JA3/JA4) — bot-management blind spot
+
+**Finding:** Modern bot-management WAFs increasingly gate on the TLS
+`ClientHello` fingerprint (JA3, and now JA4 since Chromium's 2023 extension-
+order shuffle broke JA3's assumptions) rather than just the `User-Agent`
+header — a 2026 arXiv paper trains gradient-boosted classifiers directly on
+JA4 fingerprints for bot detection, and vendors (Cloudflare, Auth0) ship it
+as a first-class signal. Sources:
+[arxiv.org/html/2602.09606](https://arxiv.org/html/2602.09606),
+[developers.cloudflare.com/bots/.../ja3-ja4-fingerprint](https://developers.cloudflare.com/bots/additional-configurations/ja3-ja4-fingerprint/index.md),
+[auth0.com/blog/strengthening-bot-detection-ja4-signals](https://auth0.com/blog/strengthening-bot-detection-ja4-signals/).
+
+**Current gap:** waftest's `--bot` testing (74 scanner User-Agents through
+the `useragent` header point) only varies the *application-layer* signal.
+`httpx`'s TLS stack produces one fixed, distinctly non-browser JA3/JA4 —
+so waftest's own traffic may itself be flagged by fingerprint before a
+User-Agent is even inspected, which the `--bot` battery can't currently
+reveal or control for.
+
+**Design sketch:** integrate an optional TLS-fingerprint-impersonation HTTP
+client (e.g. `curl_cffi`, which wraps curl-impersonate to replicate real
+browser `ClientHello`s) as an alternate transport for the `--bot` command
+specifically, so the battery can report *"blocked by UA string"* vs.
+*"blocked despite a legitimate browser TLS fingerprint — likely blocking on
+UA/behavior, not TLS"* as two distinct findings. This is a new dependency
+and a parallel code path, scoped as its own feature, not a quick patch.
+
+### 3.3 GraphQL batching/complexity amplification — partially covered
+
+**Finding:** Batched queries defeat per-request rate limits because they
+arrive as a single HTTP request (confirmed via Invicti/Strobes 2026
+guidance); the `graphql.yaml` corpus already has batching/aliasing/nested
+payloads, and this pass added transforms to vary their shape. **Not yet
+covered:** `@defer`/`@stream` directive abuse to hide sensitive fields from
+naive complexity calculators, and measuring actual resolver-timing
+amplification (currently waftest only checks block/pass, not response
+latency as a cost signal).
+
+**Design sketch:** add a `--timing` mode to `score`/`bypass` that records
+`elapsed_ms` (already captured in `ResponseRecord`, currently discarded in
+aggregation) and flags payloads whose *latency* spiked without being
+blocked — a cheap DoS-amplification signal distinct from WAF pass/block.
+
+### 3.4 Adversarial-ML-grade guided search (full WAF-A-MoLE-style loop)
+
+**What shipped this pass** (§2) is a safe, cheap approximation: persistent
+cross-run chain-success memory. **What the full research technique does
+and waftest doesn't (yet):** WAF-A-MoLE runs an actual hill-climbing/genetic
+loop *within a single target*, using the WAF's own confidence/anomaly score
+(available when testing an open-source WAF like ModSecurity locally) to
+guide each mutation step, not just remembering past wins. This requires a
+score-returning oracle, which a black-box production WAF doesn't expose
+(it just blocks or doesn't) — so the full technique applies cleanly only
+when testing self-hosted ModSecurity/CRS at a known paranoia level.
+
+**Design sketch for a future `--target-modsecurity` mode:** when the user
+confirms they're testing a local, self-hosted ModSecurity instance (e.g. in
+CI against a reference app), read its anomaly score from the
+`X-WAF-Anomaly-Score` debug header or audit log, and run genuine hill-
+climbing: mutate one transform at a time, keep the mutation if the score
+drops, repeat — a scoped, opt-in advanced mode rather than the default.
+
+### 3.5 SARIF output (already on the pre-existing roadmap, re-confirmed valuable)
+
+No new research needed here — this remains the most-requested-pattern gap
+for CI/code-scanning dashboard integration (GitHub/GitLab-native findings
+display). Design is straightforward: map each `Finding`
+(`waftest/bypass.py`) to a SARIF `result` with `ruleId = category`,
+`level = error` for `unmutated_pass` / `warning` for `mutation_bypass`, and
+the existing `curl_repro` string as `message.text`.
+
+---
+
+## 4. Landscape comparison (updated)
+
+| Capability | waftest (now) | GoTestWAF | wafw00f | WAFNinja | sqlmap `--tamper` |
+|---|---|---|---|---|---|
+| WAF fingerprinting | ✅ | partial | ✅ | ❌ | ❌ |
+| Auto-learns block signature | ✅ | manual | — | ❌ | ❌ |
+| Efficacy scoring (A–F) | ✅ | ✅ | ❌ | ❌ | ❌ |
+| Mutation-chain bypass discovery | ✅ | ❌ | ❌ | partial | SQLi-only |
+| **Guided/learning mutation search** | ✅ (cross-run chain-success memory) | ❌ | ❌ | ❌ | ❌ |
+| Unicode-normalization / homoglyph encoders | ✅ | ❌ | — | ❌ | partial |
+| GraphQL-specific evasion transforms | ✅ | ❌ | — | ❌ | ❌ |
+| **Replays real app traffic for false positives** | ✅ (`legit`, + Postman import) | ❌ (synthetic only) | ❌ | ❌ | ❌ |
+| HTTP/1.1 desync testing | ❌ (roadmap §3.1) | ❌ | ❌ | ❌ | ❌ |
+| TLS/JA3-JA4 fingerprint control | ❌ (roadmap §3.2) | ❌ | ❌ | ❌ | ❌ |
+| SARIF / CI-native findings | ❌ (roadmap §3.5) | ❌ | ❌ | ❌ | ❌ |
+
+waftest is, as far as this research found, the only tool in this
+comparison set that does guided mutation learning, real-traffic false-
+positive replay, *and* Unicode/GraphQL-specific evasion — the desync and
+TLS-fingerprint gaps (§3.1, §3.2) are shared with every other tool here, not
+a waftest-specific weakness, and are flagged as the two highest-value next
+investments precisely because nothing in this space covers them either.
+
+---
+
+## 5. Sources consulted
+
+- OWASP CRS — [False Positives and Tuning](https://coreruleset.org/docs/concepts/false_positives_tuning), [Paranoia Levels](https://coreruleset.org/docs/concepts/paranoia_levels)
+- Demetrio, Valenza, Costa, Lagorio — *WAF-A-MoLE: Evading Web Application Firewalls through Adversarial Machine Learning* (SAC 2020) — [arXiv:2001.01952](https://arxiv.org/pdf/2001.01952); tool: [github.com/AvalZ/waf-a-mole](https://github.com/AvalZ/waf-a-mole)
+- PortSwigger Research — [HTTP/1.1 Must Die: The Desync Endgame](https://portswigger.net/research/http1-must-die) (2025), [HTTP Terminator](https://portswigger.net/research/http-terminator) (2026)
+- jlajara — [WAF Bypassing with Unicode Compatibility](https://jlajara.gitlab.io/Bypass_WAF_Unicode)
+- Invicti — [GraphQL Security Testing Checklist](https://www.invicti.com/blog/web-security/graphql-security-testing-checklist) (2026)
+- dev.to — [GraphQL security: what WAAPs miss and how to fix it](https://dev.to/falconsedge68483/graphql-security-what-waaps-miss-and-how-to-fix-it-1gnj)
+- arXiv 2602.09606 — *When Handshakes Tell the Truth: Detecting Web Bad Bots via TLS Fingerprints* (2026)
+- Cloudflare Docs — [JA3/JA4 Fingerprint](https://developers.cloudflare.com/bots/additional-configurations/ja3-ja4-fingerprint/index.md); Auth0 — [Strengthening Bot Detection with JA4 Signals](https://auth0.com/blog/strengthening-bot-detection-ja4-signals/)
+
+All claims above are attributed to a specific source; where a source was a
+vendor blog rather than peer-reviewed research (noted inline in each
+finding), that is stated rather than presented as settled fact.

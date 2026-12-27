@@ -230,5 +230,65 @@ def t_xpath_quote(s: str) -> str:
     return s.replace("'", '"') if "'" in s else s.replace('"', "'")
 
 
+# --------------------------------------------------------------------------
+# GraphQL — evasion techniques documented in community/PortSwigger WAF-
+# evasion write-ups: naive signature WAFs match keyword substrings, but
+# GraphQL's grammar tolerates whitespace/alias variation the regex doesn't
+# expect, and some introspection blockers key on an exact "__schema"/"__type"
+# substring that breaks the moment something harmless is inserted beside it.
+# --------------------------------------------------------------------------
+@transform("graphql_whitespace_vary", "graphql")
+def t_graphql_whitespace(s: str) -> str:
+    """Insert GraphQL-insignificant whitespace around braces/parens.
+
+    The GraphQL parser ignores it; a regex-based WAF signature tuned to a
+    tight pattern like ``{__schema{`` may not.
+    """
+    s = re.sub(r"\{", " { ", s)
+    s = re.sub(r"\}", " } ", s)
+    s = re.sub(r"\(", " ( ", s)
+    return s
+
+
+@transform("graphql_alias_wrap", "graphql")
+def t_graphql_alias(s: str) -> str:
+    """Wrap the query in a harmless top-level alias.
+
+    Some WAF rules anchor on the query *starting* with a sensitive field
+    name; an alias changes what the match sees at that position while the
+    query still resolves identically.
+    """
+    return "{ q: " + s.strip().lstrip("{").rstrip("}") + " }" if s.strip().startswith("{") else s
+
+
+@transform("graphql_introspection_bypass_char", "graphql")
+def t_graphql_introspection_char(s: str) -> str:
+    """Insert a zero-effect character after ``__schema``/``__type``.
+
+    A documented introspection-blocker bypass: some blockers match the exact
+    substring ``__schema`` / ``__type``; inserting whitespace or an empty
+    inline comment between the keyword and its following brace/paren still
+    parses as the same field in GraphQL but defeats a naive substring check.
+    """
+    s = re.sub(r"(__schema)(\s*\{)", r"\1 \2", s)
+    s = re.sub(r"(__type)(\s*\()", r"\1 \2", s)
+    return s
+
+
+@transform("graphql_nested_relocate", "graphql")
+def t_graphql_nested_relocate(s: str) -> str:
+    """Move a bare top-level arg into a nested ``input`` object.
+
+    Several WAAP products only inspect top-level GraphQL arguments for
+    injection patterns; nesting the same value inside an input object
+    (a pattern real schemas commonly use anyway) can slip past that.
+    """
+    m = re.match(r"^(\{?\s*\w+)\(([\w]+):(.+)\)(.*)$", s)
+    if m:
+        field, argname, argval, rest = m.groups()
+        return f"{field}(input:{{{argname}:{argval}}}){rest}"
+    return s
+
+
 def mutate_names() -> List[str]:
     return list(TRANSFORMS)

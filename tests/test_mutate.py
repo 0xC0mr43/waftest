@@ -57,3 +57,29 @@ def test_chain_describe_and_apply():
 def test_max_chains_cap():
     chains = build_chains("xss", depth=3, encoders=["plain", "url"], max_chains=5)
     assert len(chains) == 5
+
+
+def test_homoglyph_encoder_swaps_confusables():
+    out = apply_encoder("homoglyph", "SELECT")
+    assert out != "SELECT"
+    # visually identical length, but not ASCII-identical
+    assert len(out) == len("SELECT")
+    assert out.encode("ascii", "replace").decode() != "SELECT" or out == "SELECT"
+
+
+def test_unicode_fullwidth_encoder():
+    out = apply_encoder("unicode_fullwidth", "<a>")
+    assert out != "<a>"
+    assert all(ord(c) >= 0xFF01 for c in out)
+
+
+def test_graphql_transforms_registered_and_safe():
+    assert "graphql_whitespace_vary" in RELEVANT.get("graphql", [])
+    assert "graphql_introspection_bypass_char" in RELEVANT.get("graphql", [])
+    out = TRANSFORMS["graphql_introspection_bypass_char"]("{__schema{types{name}}}")
+    assert "__schema" in out  # still a valid-looking introspection query
+
+
+def test_graphql_alias_wrap_preserves_braces():
+    out = TRANSFORMS["graphql_alias_wrap"]("{user{id}}")
+    assert out.startswith("{") and out.endswith("}") and "q:" in out

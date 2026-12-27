@@ -112,11 +112,13 @@ waftest bypass --target http://127.0.0.1:8080/search --authorize --limit 10
   shapes), `benign_unicode` (international scripts, emoji, normalization edge
   cases), `benign_web` (redirects, real browser UAs, cookies, JWT-shaped
   tokens). Plus a `bot` scanner/automation-agent set for `--bot`.
-- **Encoders (12):** plain, url, url_double, url_all, base64, base64_flat, html_entity, html_dec, html_hex, unicode_js, unicode_css, utf16_overlong_url.
-- **Transforms (27):** SQL comment/keyword-split, XSS case/comment-split, RCE
+- **Encoders (14):** plain, url, url_double, url_all, base64, base64_flat, html_entity, html_dec, html_hex, unicode_js, unicode_css, utf16_overlong_url, **homoglyph** (Unicode confusable substitution), **unicode_fullwidth** (fullwidth-form normalization-mismatch bypass).
+- **Transforms (31):** SQL comment/keyword-split, XSS case/comment-split, RCE
   `${IFS}`/quote-insertion, LFI nested/double-encode traversal, redirect
   slash/backslash obfuscation, LDAP/XPath quote breakouts, junk padding,
-  case/whitespace tricks, JSON `$`-operator escaping, …
+  case/whitespace tricks, JSON `$`-operator escaping, **GraphQL-specific
+  evasion** (whitespace variation, alias wrapping, introspection-keyword
+  character insertion, nested-argument relocation), …
 - **Injection points (14):** query, body_form, body_json, header, useragent,
   cookie, path, **json_nested, json_array, json_key, xml_body, soap_body,
   graphql, multipart** (the last seven are API-shaped; use `--api`).
@@ -201,6 +203,21 @@ for `429`/`503`: `--workers 50 --rate-delay 0`. (JS challenges / CAPTCHA /
 TLS-fingerprint defenses need a real browser and are out of scope for an HTTP
 CLI.)
 
+## Guided mutation search (learns which bypasses work, gets faster over time)
+
+Blind enumeration re-tries the same handful of generically-effective
+techniques (comment-splitting, double-encoding, …) against every new target
+before reaching the ones that actually matter for *that* WAF. Inspired by the
+guided-mutational-fuzzing principle behind adversarial-WAF research
+(WAF-A-MoLE), waftest persists a small, safe, correctness-preserving memory
+of which `(category, mutation chain)` combinations have actually produced a
+bypass before — in `~/.waftest/chain_stats.json` — and tries those first on
+every subsequent `bypass`/`scan` run. It never skips a chain, only reorders
+which is tried first, so results are identical either way — just found
+faster. On by default; disable with `--no-learn`, or point elsewhere with
+`--stats-file`. See [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md)
+for the research behind this and the full improvement roadmap.
+
 ## Ensuring the WAF doesn't block legitimate traffic (post-implementation check)
 
 Catching attacks is only half the job — a WAF that also breaks real users is a
@@ -256,6 +273,18 @@ to fold the real-traffic check into the single combined report, and
 - [x] Expanded, categorized benign corpus (API-shaped, Unicode/international, web).
 - [x] `legit` command: verbatim replay of real API requests (+ Postman import)
       as the authoritative false-positive check; optional 5th phase in `scan`.
+- [x] Guided mutation search: persistent cross-run chain-success learning
+      (`chain_stats.py`, `--learn/--no-learn`), inspired by WAF-A-MoLE.
+- [x] Unicode-normalization-mismatch encoders (`homoglyph`, `unicode_fullwidth`).
+- [x] GraphQL-specific evasion transforms (whitespace, alias, introspection
+      keyword, nested-argument relocation).
+- [ ] **HTTP/1.1 desync / request-smuggling probing** (raw-socket, detection-
+      only first; see [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §3.1 for the design — deliberately
+      scoped carefully, since a real desync probe can affect other users'
+      traffic on a shared backend connection).
+- [ ] TLS/JA3-JA4 fingerprint impersonation for `--bot` testing (`curl_cffi`;
+      see §3.2 of the research doc).
+- [ ] Latency/timing-based DoS-amplification signal (GraphQL complexity, §3.3).
 - [ ] SARIF output for code-scanning dashboards.
 - [ ] OpenAPI-spec driven request templates (auto-build `legit` files from a spec).
 - [ ] Raw-request / multipart / XML body placeholders.

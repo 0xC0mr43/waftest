@@ -1,49 +1,138 @@
-# Template for `waftest legit --file <this file>`.
+# ============================================================================
+# waftest `legit` template — universal, any-application starter set.
 #
-# List YOUR application's real, legitimate requests here — things actual
-# users/clients send in normal operation. Each one is replayed VERBATIM
-# (no mutation, no injection) against the target. Any that the WAF blocks is
-# a genuine false positive: real functionality the WAF is breaking.
+# Purpose: `waftest legit --file <this file>` replays every entry below
+# VERBATIM (no mutation) against your target. Anything the WAF blocks is a
+# genuine false positive — real functionality the WAF is breaking.
 #
-# Fastest way to fill this in for real: export your Postman collection (or
-# Insomnia -> Postman format) and pass that file directly to `--file` instead
-# — waftest auto-detects a Postman v2 collection and flattens it to this same
-# shape, no conversion needed. Or point an OpenAPI example generator / your
-# e2e-test fixtures at this format.
+# This file is deliberately organized by APPLICATION SHAPE and AUTH TYPE so
+# it works as a starting point for ANY project: delete the sections that
+# don't apply to your app, fill in real values (base URL via --target,
+# tokens, field names), and add more entries copied from your own traffic
+# (browser DevTools "Copy as cURL", your e2e test fixtures, or a Postman
+# export — point --file straight at a Postman v2 collection export instead
+# of this format; it's auto-detected).
 #
-# `url` may be absolute, or relative (joined to `--target`).
+# Fields per entry:
+#   name        - human label, shown in reports
+#   method      - GET/POST/PUT/PATCH/DELETE
+#   url         - absolute, or relative (joined to --target)
+#   headers     - dict, merged with --header flags and auth below
+#   json        - a dict/list -> sent as application/json
+#   data        - a dict -> sent as application/x-www-form-urlencoded
+#   content     - a raw string -> sent as the literal body (XML/SOAP/text)
+#   files       - a dict {field: "filename.ext"} -> sent as multipart
+# ============================================================================
 
-- name: "homepage load"
+# --------------------------------------------------------------------------
+# SECTION A — Public / unauthenticated traffic (any app has some of this)
+# --------------------------------------------------------------------------
+- name: "homepage / health check"
   method: GET
   url: /
 
-- name: "search with apostrophe in query"
+- name: "search with an apostrophe in the query (common false-positive trigger)"
   method: GET
   url: "/search?q=O%27Brien"
 
-- name: "create order (JSON body)"
+- name: "search with SQL-keyword-looking but harmless prose"
+  method: GET
+  url: "/search?q=select+the+best+plan+and+order+it"
+
+- name: "legitimate same-origin redirect target"
+  method: GET
+  url: "/post-login?return_to=%2Fdashboard%3Ftab%3Dsettings"
+
+- name: "static asset with a realistic filename"
+  method: GET
+  url: "/assets/invoice-%234471_final%20(copy).pdf"
+
+# --------------------------------------------------------------------------
+# SECTION B — Bearer token / JWT / OAuth auth (REST or GraphQL APIs)
+# Delete this section's auth header if not applicable, or replace with a
+# real test-account token. NEVER put a production secret in this file.
+# --------------------------------------------------------------------------
+- name: "[Bearer] get current user profile"
+  method: GET
+  url: /api/v1/me
+  headers:
+    Authorization: "Bearer <put-a-real-test-token-here>"
+
+- name: "[Bearer] create a resource (JSON body, nested + unicode + special chars)"
   method: POST
   url: /api/v1/orders
   headers:
     Authorization: "Bearer <put-a-real-test-token-here>"
     Content-Type: application/json
   json:
-    customer_name: "Jean-Luc Picard"
+    customer_name: "Nguyễn Văn An"
+    notes: "Please deliver after 5pm & leave at the door. Thanks!"
     items:
       - sku: "A-1042"
         qty: 2
-    notes: "Please deliver after 5pm & leave at the door."
+    metadata:
+      source: "mobile-app"
+      filter: { "price": { "$gte": 10, "$lte": 100 } }
 
-- name: "update profile with unicode name"
+- name: "[Bearer] update a resource (PATCH, international text)"
   method: PATCH
   url: /api/v1/users/me
   headers:
     Authorization: "Bearer <put-a-real-test-token-here>"
   json:
-    display_name: "Nguyễn Văn An"
+    display_name: "Jean-Luc Picard"
     bio: "I <3 building things. SELECT is my favorite SQL keyword at work ;)"
 
-- name: "file upload (resume)"
+- name: "[Bearer] GraphQL query"
+  method: POST
+  url: /graphql
+  headers:
+    Authorization: "Bearer <put-a-real-test-token-here>"
+    Content-Type: application/json
+  json:
+    query: "query { products(filter: {price_lt: 100, in_stock: true}) { id name } }"
+    variables: {}
+
+# --------------------------------------------------------------------------
+# SECTION C — Session cookie auth (traditional server-rendered web apps)
+# --------------------------------------------------------------------------
+- name: "[Cookie] authenticated dashboard page"
+  method: GET
+  url: /dashboard
+  headers:
+    Cookie: "session_id=<put-a-real-test-session-cookie-here>"
+
+- name: "[Cookie] web form submit (urlencoded body)"
+  method: POST
+  url: /account/update
+  headers:
+    Cookie: "session_id=<put-a-real-test-session-cookie-here>"
+  data:
+    full_name: "Seán Ó Súilleabháin"
+    comment: "Order #12345 shipped to 742 Evergreen Terrace; thanks & regards."
+
+# --------------------------------------------------------------------------
+# SECTION D — API key auth
+# --------------------------------------------------------------------------
+- name: "[API key] list resources"
+  method: GET
+  url: "/api/v1/items?sort=-created_at&filter[status]=active&page[size]=50"
+  headers:
+    X-API-Key: "<put-a-real-test-api-key-here>"
+
+# --------------------------------------------------------------------------
+# SECTION E — Basic auth
+# --------------------------------------------------------------------------
+- name: "[Basic] admin-area read"
+  method: GET
+  url: /admin/status
+  headers:
+    Authorization: "Basic <base64-of-test-user:test-pass>"
+
+# --------------------------------------------------------------------------
+# SECTION F — File / multipart uploads
+# --------------------------------------------------------------------------
+- name: "resume/document upload"
   method: POST
   url: /api/v1/uploads
   headers:
@@ -51,15 +140,21 @@
   files:
     file: "resume_final_v2 (1).pdf"
 
-- name: "GraphQL search query"
+- name: "profile photo upload"
   method: POST
-  url: /graphql
+  url: /api/v1/users/me/avatar
   headers:
-    Content-Type: application/json
-  json:
-    query: "query { products(filter: {price_lt: 100, in_stock: true}) { id name } }"
-    variables: {}
+    Authorization: "Bearer <put-a-real-test-token-here>"
+  files:
+    avatar: "profile_photo_2024.jpg"
 
-- name: "legitimate redirect after login"
-  method: GET
-  url: "/post-login?return_to=%2Fdashboard%3Ftab%3Dsettings"
+# --------------------------------------------------------------------------
+# SECTION G — XML / SOAP consumers (legacy / enterprise integrations)
+# --------------------------------------------------------------------------
+- name: "SOAP request with an ampersand in a legitimate value"
+  method: POST
+  url: /soap/orders
+  headers:
+    Content-Type: "text/xml; charset=utf-8"
+    SOAPAction: '""'
+  content: "<?xml version=\"1.0\" encoding=\"UTF-8\"?><soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\"><soap:Body><GetOrder><customer>O'Brien &amp; Sons</customer></GetOrder></soap:Body></soap:Envelope>"

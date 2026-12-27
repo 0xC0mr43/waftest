@@ -12,6 +12,7 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
+from .chain_stats import DEFAULT_STATS_PATH, load_stats, rank_chains, record_success, save_stats
 from .classify import BlockSignature, Verdict, classify
 from .corpus import load_category
 from .http_engine import Engine, ResponseRecord, build_request
@@ -104,6 +105,7 @@ async def _probe_point(
 async def _handle_payload_point(
     engine, client, method, url, payload, point, param, base_headers, sig,
     category, chains, first_only, counter, result: CategoryResult, lock: asyncio.Lock,
+    stats: Optional[Dict[str, Dict[str, int]]] = None,
 ):
     # 1. Baseline: does the WAF block this payload raw at this point?
     base_resp = await _probe_point(
@@ -150,6 +152,8 @@ async def _handle_payload_point(
                     status=resp.status, verdict="passed",
                     body_len=resp.body_len, param=param,
                 ))
+                if stats is not None:
+                    record_success(stats, category, chain)
             if first_only:
                 return
 
@@ -171,17 +175,26 @@ async def run_bypass(
     first_only: bool = True,
     max_requests: Optional[int] = None,
     progress_cb=None,
+    learn: bool = True,
+    stats_path: str = DEFAULT_STATS_PATH,
 ) -> BypassRun:
     points = points or ["query", "body_json"]
     run = BypassRun(target=target, signature_summary=sig.to_dict())
     counter = _Counter()
     lock = asyncio.Lock()
+    stats = load_stats(stats_path) if learn else None
 
     async with engine.client(base_headers) as client:
         for category in categories:
             cat = load_category(category)
             payloads = cat.payloads[:limit] if limit else cat.payloads
             chains = build_chains(category, depth=depth, encoders=encoders, max_chains=max_chains)
+            if stats is not None:
+                # Try historically-successful chains for this category first —
+                # see chain_stats.py: a cheap, safe analogue of guided
+                # mutational search (cf. WAF-A-MoLE) that never skips a chain,
+                # only reorders which is tried first.
+                chains = rank_chains(chains, category, stats)
             result = CategoryResult(category=category, total_payloads=len(payloads))
             start_n = counter.n
 
@@ -193,7 +206,7 @@ async def run_bypass(
                     tasks.append(_handle_payload_point(
                         engine, client, method, url(target), payload, point, param,
                         base_headers, sig, category, chains, first_only, counter,
-                        result, lock,
+                        result, lock, stats,
                     ))
             await asyncio.gather(*tasks)
 
@@ -202,6 +215,8 @@ async def run_bypass(
             if progress_cb:
                 progress_cb(category, result)
 
+    if stats is not None:
+        save_stats(stats, stats_path)
     run.total_requests = counter.n
     return run
 

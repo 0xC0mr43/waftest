@@ -32,6 +32,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 from . import __version__
 from .calibrate import calibrate as run_calibrate
+from .chain_stats import DEFAULT_STATS_PATH
 from .classify import BlockSignature
 from .corpus import available_categories, is_benign_category, load_category
 from .fingerprint import fingerprint as run_fingerprint
@@ -244,10 +245,16 @@ def _print_calibration(cal) -> None:
 @click.option("--html", "html_out", default=None, help="Write HTML report to this path.")
 @click.option("--authorize", is_flag=True, help="Acknowledge you are authorized (skips the prompt).")
 @click.option("--fail-on-bypass", is_flag=True, help="Exit non-zero if any bypass is found (CI gating).")
+@click.option("--learn/--no-learn", default=True,
+              help="Remember which mutation chains succeeded (per category) and try them "
+                   "first next time — a cheap, safe form of guided mutation search "
+                   "(default: on). Stats persist in --stats-file.")
+@click.option("--stats-file", default=DEFAULT_STATS_PATH,
+              help="Where chain-success stats are stored/read (default: ~/.waftest/chain_stats.json).")
 def bypass_cmd(target, method, categories, points, api, bot, param, headers, depth, encoders_opt,
                max_chains, limit, all_chains, max_requests, workers, rate_delay, timeout,
                retries, insecure, proxy, block_status, block_regex, no_calibrate,
-               json_out, html_out, authorize, fail_on_bypass):
+               json_out, html_out, authorize, fail_on_bypass, learn, stats_file):
     from .bypass import run_bypass  # local import keeps 'list' fast
     from . import report as report_mod
 
@@ -298,6 +305,7 @@ def bypass_cmd(target, method, categories, points, api, bot, param, headers, dep
             method=method, points=point_list, param=param, base_headers=base_headers,
             depth=depth, encoders=enc_list, max_chains=max_chains, limit=limit,
             first_only=not all_chains, max_requests=max_requests, progress_cb=progress,
+            learn=learn, stats_path=stats_file,
         ))
 
     _print_summary(run)

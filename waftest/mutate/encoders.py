@@ -106,6 +106,58 @@ def enc_overlong(s: str) -> str:
     return "".join(out)
 
 
+# Unicode "confusable"/homoglyph substitution table — ASCII letters common in
+# attack keywords (SELECT, UNION, script, alert, etc.) mapped to visually
+# identical or near-identical code points from other scripts (Cyrillic,
+# Greek, fullwidth Latin). Grounded in documented Unicode-normalization WAF
+# bypass research: a WAF that matches ASCII keywords literally sees none of
+# these, while a backend that Unicode-normalizes (NFKC) or does
+# script-insensitive comparison may still execute the original meaning.
+# See: https://jlajara.gitlab.io/Bypass_WAF_Unicode (CAPEC-71 / UTS #39).
+_CONFUSABLES = {
+    "a": "а", "A": "А",   # Cyrillic а/А (U+0430/U+0410)
+    "e": "е", "E": "Е",   # Cyrillic е/Е
+    "o": "о", "O": "О",   # Cyrillic о/О
+    "p": "р", "P": "Р",   # Cyrillic р/Р
+    "c": "с", "C": "С",   # Cyrillic с/С
+    "x": "х", "X": "Х",   # Cyrillic х/Х
+    "i": "і", "I": "І",   # Cyrillic і/І (Ukrainian)
+    "y": "у",             # Cyrillic у
+    "s": "ѕ",             # Cyrillic ѕ (U+0455)
+}
+
+
+@encoder("homoglyph")
+def enc_homoglyph(s: str) -> str:
+    """Swap ASCII letters for Unicode confusables (Cyrillic/Greek lookalikes).
+
+    Defeats WAF rules that match attack keywords as literal ASCII bytes, when
+    the backend later Unicode-normalizes or does case/script-insensitive
+    comparisons that still resolve the confusable back to its meaning.
+    """
+    return "".join(_CONFUSABLES.get(c, c) for c in s)
+
+
+@encoder("unicode_fullwidth")
+def enc_fullwidth(s: str) -> str:
+    """Map ASCII 0x21-0x7E to their Unicode fullwidth forms (U+FF01-U+FF5E).
+
+    A backend performing NFKC/NFKD Unicode normalization *after* a WAF's
+    ASCII-literal check will collapse these back to plain ASCII — the
+    canonical "normalization mismatch" bypass (CAPEC-71; see jlajara's
+    Bypass_WAF_Unicode write-up and OWASP ASVS V1.1.1 on normalize-before-
+    validate ordering).
+    """
+    out = []
+    for c in s:
+        o = ord(c)
+        if 0x21 <= o <= 0x7E:
+            out.append(chr(o - 0x21 + 0xFF01))
+        else:
+            out.append(c)
+    return "".join(out)
+
+
 def apply_encoder(name: str, payload: str) -> str:
     try:
         return ENCODERS[name](payload)

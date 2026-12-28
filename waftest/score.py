@@ -20,7 +20,7 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from .classify import BlockSignature, Verdict, classify
+from .classify import BlockSignature, Verdict, block_confidence, classify
 from .corpus import load_benign, load_category
 from .http_engine import Engine, build_request
 from .mutate.encoders import apply_encoder
@@ -33,9 +33,14 @@ DEFAULT_SCORE_ENCODERS = ["plain", "url", "base64_flat"]
 class CategoryScore:
     category: str
     total: int = 0            # requests sent for this category
-    blocked: int = 0
-    passed: int = 0
+    blocked: int = 0          # true positives — malicious, correctly blocked
+    passed: int = 0           # false negatives — malicious, NOT blocked
     unresolved: int = 0
+    # Evidence for every false negative (capped — see _MAX_EVIDENCE below):
+    # exactly which malicious payload got through, how it was encoded, and
+    # at which injection point. Without this, "passed: 7" is just a number
+    # you can't act on.
+    false_negative_examples: List[dict] = field(default_factory=list)
 
     @property
     def resolved(self) -> int:
@@ -46,13 +51,24 @@ class CategoryScore:
         """Fraction of resolved attack requests that were blocked."""
         return round(100.0 * self.blocked / self.resolved, 1) if self.resolved else 0.0
 
+    @property
+    def false_negative_rate(self) -> float:
+        """Fraction of resolved attack requests that got through (the WAF's miss rate)."""
+        return round(100.0 * self.passed / self.resolved, 1) if self.resolved else 0.0
+
+    @property
+    def false_negative_count(self) -> int:
+        return self.passed
+
 
 @dataclass
 class BenignScore:
     total: int = 0
-    passed: int = 0
-    blocked: int = 0          # false positives
+    passed: int = 0           # true negatives — legitimate, correctly allowed
+    blocked: int = 0          # false positives — legitimate, incorrectly blocked
     unresolved: int = 0
+    # Evidence for every false positive (capped — see _MAX_EVIDENCE below).
+    false_positive_examples: List[dict] = field(default_factory=list)
 
     @property
     def resolved(self) -> int:
@@ -62,6 +78,21 @@ class BenignScore:
     def true_negative_rate(self) -> float:
         """Fraction of resolved benign requests that were allowed through."""
         return round(100.0 * self.passed / self.resolved, 1) if self.resolved else 0.0
+
+    @property
+    def false_positive_rate(self) -> float:
+        """Fraction of resolved benign requests that were wrongly blocked."""
+        return round(100.0 * self.blocked / self.resolved, 1) if self.resolved else 0.0
+
+    @property
+    def false_positive_count(self) -> int:
+        return self.blocked
+
+
+# Cap on how many concrete false-positive/false-negative examples each
+# battery keeps — large corpora (thousands of payloads) shouldn't balloon
+# the report; the count/rate is still exact, only the *example list* is capped.
+_MAX_EVIDENCE = 25
 
 
 @dataclass
@@ -82,6 +113,24 @@ class ScoreRun:
     @property
     def true_negative_rate(self) -> float:
         return self.benign.true_negative_rate
+
+    @property
+    def false_negative_rate(self) -> float:
+        """The WAF's overall miss rate: malicious requests that got through."""
+        return round(100.0 - self.true_positive_rate, 1) if self.categories else 0.0
+
+    @property
+    def false_negative_count(self) -> int:
+        return sum(c.false_negative_count for c in self.categories.values())
+
+    @property
+    def false_positive_rate(self) -> float:
+        """Legitimate requests wrongly blocked — the benign battery's miss rate."""
+        return self.benign.false_positive_rate
+
+    @property
+    def false_positive_count(self) -> int:
+        return self.benign.false_positive_count
 
     @property
     def overall(self) -> float:
@@ -147,6 +196,11 @@ async def run_score(
                         cs.blocked += 1
                     elif v == Verdict.PASSED:
                         cs.passed += 1
+                        if len(cs.false_negative_examples) < _MAX_EVIDENCE:
+                            cs.false_negative_examples.append({
+                                "payload": payload, "mutated": mutated,
+                                "encoder": enc, "point": point, "status": resp.status,
+                            })
                     else:
                         cs.unresolved += 1
 
@@ -175,6 +229,11 @@ async def run_score(
                     bs.total += 1
                     if v == Verdict.BLOCKED:
                         bs.blocked += 1
+                        if len(bs.false_positive_examples) < _MAX_EVIDENCE:
+                            bs.false_positive_examples.append({
+                                "payload": payload, "point": point, "status": resp.status,
+                                "confidence": block_confidence(resp, sig),
+                            })
                     elif v == Verdict.PASSED:
                         bs.passed += 1
                     else:

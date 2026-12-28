@@ -60,6 +60,16 @@ class CategoryResult:
         defeated = self.unmutated_passes + self.mutation_bypasses
         return round(100.0 * (resolved - defeated) / resolved, 1)
 
+    @property
+    def false_negative_count(self) -> int:
+        """Every malicious request that got through — raw or via a mutation."""
+        return self.unmutated_passes + self.mutation_bypasses
+
+    @property
+    def false_negative_rate(self) -> float:
+        resolved = self.trials - self.unresolved
+        return round(100.0 * self.false_negative_count / resolved, 1) if resolved else 0.0
+
 
 @dataclass
 class BypassRun:
@@ -74,6 +84,20 @@ class BypassRun:
         for c in self.categories.values():
             out.extend(c.findings)
         return out
+
+    @property
+    def false_negative_count(self) -> int:
+        """Every malicious request that got through, across all categories —
+        each one is also in all_findings with the exact payload/chain/curl
+        repro that produced it."""
+        return sum(c.false_negative_count for c in self.categories.values())
+
+    @property
+    def false_negative_rate(self) -> float:
+        trials = sum(c.trials for c in self.categories.values())
+        unresolved = sum(c.unresolved for c in self.categories.values())
+        resolved = trials - unresolved
+        return round(100.0 * self.false_negative_count / resolved, 1) if resolved else 0.0
 
 
 class _Counter:

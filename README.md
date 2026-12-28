@@ -349,6 +349,36 @@ check trustworthy for *your* environment specifically, not a generic guess.
 to fold the real-traffic check into the single combined report, and
 `--fail-on-block` to gate CI on it alongside `--fail-on-bypass`.
 
+### False positives and false negatives — how waftest measures each
+
+Every command that classifies a response explicitly tracks **both**:
+
+- **False positive** — a *legitimate* request the WAF wrongly blocked.
+  Measured by `legit` (your own real traffic — the authoritative check) and
+  `score`'s benign battery. Every false positive is further split into
+  **confirmed** (real evidence: a learned WAF body marker or a connection
+  reset) vs. **ambiguous** (the block rests only on a status code that's
+  commonly an unrelated application/method error — `400/404/405/415/422/501`)
+  — see `block_confidence()` in `classify.py`. This split exists because a
+  flat false-positive count lies: a `501` from an endpoint that never
+  implemented that HTTP method isn't a WAF finding at all.
+- **False negative** — a *malicious* request that got through. Measured by
+  `bypass`/`scan` (`unmutated_passes` + `mutation_bypasses` — every one is a
+  `Finding` with the exact payload, mutation chain, injection point, and a
+  ready-to-run curl repro) and by `score`'s attack battery (`passed` per
+  category, with up to 25 concrete `false_negative_examples` — payload,
+  encoding, injection point, status — kept per category so the count is
+  always backed by evidence you can act on, not just a number).
+
+Both directions report an explicit **rate** (`false_positive_rate`,
+`false_negative_rate`) computed **only over resolved requests**
+(blocked + passed) — a network error, timeout, or a response the signature
+can't confidently call either way (`Verdict.UNRESOLVED`) is excluded from
+both denominators so it can never silently inflate or deflate either rate.
+These fields are in every JSON report (`score`, `bypass`, `scan`, `legit`)
+and labeled explicitly in the console/HTML output, not buried under generic
+names like "passed"/"blocked".
+
 ## Safety & scope
 
 - Requires explicit authorization acknowledgement before sending traffic.

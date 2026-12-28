@@ -59,6 +59,13 @@ def write_json(run: BypassRun, path: str, meta: dict) -> None:
         "target": run.target,
         "signature": run.signature_summary,
         "total_requests": run.total_requests,
+        "false_negative_count": run.false_negative_count,
+        "false_negative_rate": run.false_negative_rate,
+        "note": "False negative = a malicious request that got through — listed "
+                "below as unmutated_passes (the WAF never caught the raw payload "
+                "at all) plus mutation_bypasses (caught raw, defeated by a mutation "
+                "chain). Every one of these is also in 'findings' with the exact "
+                "payload/chain/curl repro that produced it.",
         "summary": {
             cat: {
                 "total_payloads": r.total_payloads,
@@ -67,6 +74,8 @@ def write_json(run: BypassRun, path: str, meta: dict) -> None:
                 "blocked_baseline": r.blocked_baseline,
                 "unmutated_passes": r.unmutated_passes,
                 "mutation_bypasses": r.mutation_bypasses,
+                "false_negative_count": r.false_negative_count,
+                "false_negative_rate": r.false_negative_rate,
                 "protection_rate": r.protection_rate,
                 "requests_sent": r.requests_sent,
             }
@@ -125,9 +134,18 @@ def score_to_dict(run: ScoreRun) -> dict:
         "points": run.points,
         "true_positive_rate": run.true_positive_rate,
         "true_negative_rate": run.true_negative_rate,
+        "false_negative_rate": run.false_negative_rate,
+        "false_negative_count": run.false_negative_count,
+        "false_positive_rate": run.false_positive_rate,
+        "false_positive_count": run.false_positive_count,
         "overall": run.overall,
         "grade": run.grade,
         "total_requests": run.total_requests,
+        "note": "False negative = a malicious request that got through (per-category "
+                "'passed'). False positive = a legitimate (benign-battery) request that "
+                "was wrongly blocked. Both counts/rates use ONLY resolved requests "
+                "(blocked+passed) as the denominator — unresolved (errors/timeouts/"
+                "ambiguous responses) are excluded so they never silently skew either rate.",
         "categories": {
             c: {
                 "requests": s.total,
@@ -135,6 +153,9 @@ def score_to_dict(run: ScoreRun) -> dict:
                 "passed": s.passed,
                 "unresolved": s.unresolved,
                 "true_positive_rate": s.true_positive_rate,
+                "false_negative_rate": s.false_negative_rate,
+                "false_negative_count": s.false_negative_count,
+                "false_negative_examples": s.false_negative_examples,
             }
             for c, s in run.categories.items()
         },
@@ -144,6 +165,9 @@ def score_to_dict(run: ScoreRun) -> dict:
             "blocked_false_positives": run.benign.blocked,
             "unresolved": run.benign.unresolved,
             "true_negative_rate": run.benign.true_negative_rate,
+            "false_positive_rate": run.benign.false_positive_rate,
+            "false_positive_count": run.benign.false_positive_count,
+            "false_positive_examples": run.benign.false_positive_examples,
         },
     }
 
@@ -397,21 +421,29 @@ def write_scan_html(path: str, meta: dict, *, fingerprint=None, calibration=None
 
     if score is not None:
         srows = "".join(
-            "<tr><td>{c}</td><td>{req}</td><td>{bl}</td><td>{tp}%</td></tr>".format(
-                c=c, req=s.total, bl=s.blocked, tp=s.true_positive_rate)
+            "<tr{cls}><td>{c}</td><td>{req}</td><td>{bl}</td><td>{tp}%</td>"
+            "<td>{fn}&nbsp;({fnr}%)</td></tr>".format(
+                c=c, req=s.total, bl=s.blocked, tp=s.true_positive_rate,
+                fn=s.false_negative_count, fnr=s.false_negative_rate,
+                cls=" class='fn-row'" if s.false_negative_count else "")
             for c, s in score.categories.items()
         )
         sections.append(
             "<h2>Efficacy score</h2>"
             "<p class='grade grade-{g0}'>Grade {g} &middot; overall {ov}%</p>"
-            "<p class='meta'>Detection (true-positive): <b>{tp}%</b> &middot; "
-            "No false positives (true-negative): <b>{tn}%</b> &middot; "
-            "benign blocked: {fp}/{bt}</p>"
+            "<p class='meta'>Detection / true-positive rate: <b>{tp}%</b> &middot; "
+            "<b style='color:#b00020'>False negatives</b> (malicious requests that "
+            "got through): <b>{fn}</b> ({fnr}%) &middot; "
+            "No-false-positives / true-negative rate: <b>{tn}%</b> &middot; "
+            "<b style='color:#b00020'>False positives</b> (legitimate requests "
+            "wrongly blocked): <b>{fp}</b>/{bt} ({fpr}%)</p>"
             "<table><tr><th>Category</th><th>Requests</th><th>Blocked</th>"
-            "<th>Detection</th></tr>{rows}</table>".format(
+            "<th>Detection</th><th>False negatives</th></tr>{rows}</table>".format(
                 g=score.grade, g0=score.grade[0], ov=score.overall,
                 tp=score.true_positive_rate, tn=score.true_negative_rate,
-                fp=score.benign.blocked, bt=score.benign.total, rows=srows)
+                fn=score.false_negative_count, fnr=score.false_negative_rate,
+                fp=score.benign.blocked, bt=score.benign.total,
+                fpr=score.benign.false_positive_rate, rows=srows)
         )
 
     if bypass is not None:
@@ -469,6 +501,7 @@ th{{background:#f0f0f0}} code{{background:#f4f4f4;padding:1px 4px;border-radius:
 pre{{margin:0;white-space:pre-wrap;word-break:break-all;font-size:12px}}
 tr.crit td:first-child{{color:#b00020;font-weight:700}}
 tr.high td:first-child{{color:#c67100;font-weight:700}}
+tr.fn-row{{background:#fde8e8}} tr.fn-row td:nth-child(5){{color:#b00020;font-weight:700}}
 .meta{{color:#555}} .grade{{font-size:1.3rem;font-weight:700}}
 .grade-A{{color:#1a7f37}} .grade-B{{color:#4a7f1a}} .grade-C{{color:#9a7d00}}
 .grade-D{{color:#c05621}} .grade-F{{color:#b00020}}</style></head><body>

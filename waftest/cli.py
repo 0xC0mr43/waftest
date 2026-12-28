@@ -346,8 +346,11 @@ def _print_summary(run) -> None:
                   f"{r.protection_rate}%")
     console.print(t)
     findings = run.all_findings
-    console.print(f"[bold]Total requests:[/] {run.total_requests}   "
-                  f"[bold]Findings:[/] {len(findings)}")
+    console.print(
+        f"[bold]Total requests:[/] {run.total_requests}   "
+        f"[bold]Findings:[/] {len(findings)}   "
+        f"[bold red]False negatives[/] (malicious requests that got through): "
+        f"{run.false_negative_count} ({run.false_negative_rate}%)")
     for f in findings[:15]:
         sev = "CRITICAL" if f.kind == "unmutated_pass" else "HIGH"
         console.print(f"  [red]{sev}[/] {f.category}/{f.point} via "
@@ -554,18 +557,26 @@ def _print_score(run) -> None:
     t = Table(title="Efficacy score")
     t.add_column("category"); t.add_column("requests", justify="right")
     t.add_column("blocked", justify="right"); t.add_column("detection", justify="right")
+    t.add_column("false negatives", justify="right")
     for cat, s in run.categories.items():
-        t.add_row(cat, str(s.total), str(s.blocked), f"{s.true_positive_rate}%")
+        fn_label = f"[red]{s.false_negative_count}[/] ({s.false_negative_rate}%)" \
+            if s.false_negative_count else "0"
+        t.add_row(cat, str(s.total), str(s.blocked), f"{s.true_positive_rate}%", fn_label)
     if run.benign.total:
         t.add_row("[dim]benign[/]", str(run.benign.total),
                   f"[red]{run.benign.blocked}[/] (false pos)",
-                  f"{run.benign.true_negative_rate}% pass")
+                  f"{run.benign.true_negative_rate}% pass", "[dim]n/a[/]")
     console.print(t)
     grade_color = {"A": "green", "B": "green", "C": "yellow", "D": "dark_orange", "F": "red"}
     gc = grade_color.get(run.grade[0], "white")
     console.print(
-        f"[bold]Detection (true-positive):[/] {run.true_positive_rate}%   "
-        f"[bold]No-false-positive (true-negative):[/] {run.true_negative_rate}%")
+        f"[bold]Detection / true-positive rate:[/] {run.true_positive_rate}%   "
+        f"[bold red]False negatives[/] (malicious got through): "
+        f"{run.false_negative_count} ({run.false_negative_rate}%)")
+    console.print(
+        f"[bold]No-false-positives / true-negative rate:[/] {run.true_negative_rate}%   "
+        f"[bold red]False positives[/] (legitimate wrongly blocked): "
+        f"{run.false_positive_count}/{run.benign.total} ({run.false_positive_rate}%)")
     console.print(f"[bold]Overall:[/] {run.overall}%   "
                   f"[bold {gc}]Grade {run.grade}[/]   "
                   f"[dim]({run.total_requests} requests)[/]")

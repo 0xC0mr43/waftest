@@ -82,6 +82,20 @@ def _parse_headers(items) -> Dict[str, str]:
     return out
 
 
+# Trust-boundary spoofing headers (--spoof-internal-ip): many apps/WAFs apply
+# relaxed rules to "internal" traffic based on a claimed client IP from one
+# of these headers, without re-validating it against the actual TCP peer —
+# documented across go-chi's RealIP middleware, 1Panel, and others. Applied
+# to every request in a run so results can be diffed against a plain run.
+INTERNAL_IP_SPOOF_HEADERS = {
+    "X-Forwarded-For": "127.0.0.1",
+    "X-Real-IP": "127.0.0.1",
+    "X-Client-IP": "127.0.0.1",
+    "True-Client-IP": "127.0.0.1",
+    "X-Originating-IP": "127.0.0.1",
+}
+
+
 def _make_engine(workers, timeout, rate_delay, insecure, proxy, retries) -> Engine:
     return Engine(
         workers=workers, timeout=timeout, rate_delay=rate_delay,
@@ -182,6 +196,12 @@ def fingerprint_cmd(target, method, point, param, headers, workers, timeout, ins
         console.print(t)
     if fp.wafw00f:
         console.print(f"[bold]wafw00f[/]: {fp.wafw00f}")
+    if fp.platforms:
+        pt = Table(title="Edge/gateway/serverless platform(s) observed (not WAFs)")
+        pt.add_column("platform"); pt.add_column("evidence")
+        for name in fp.platforms:
+            pt.add_row(name, ", ".join(fp.platform_evidence.get(name, []))[:80])
+        console.print(pt)
 
 
 # ---------------------------------------------------------------------------
@@ -260,15 +280,25 @@ def _print_calibration(cal) -> None:
                    "Cloudflare all only inspect a prefix of the body). One extra probe per "
                    "cutoff per payload/point — recommended with a body-carrying --points "
                    "(e.g. body_json) and a small --limit, since each probe is up to ~1 MiB.")
+@click.option("--spoof-internal-ip", is_flag=True,
+              help="Add X-Forwarded-For/X-Real-IP/X-Client-IP/True-Client-IP/"
+                   "X-Originating-IP: 127.0.0.1 to every request, to test whether this "
+                   "WAF or the app behind it relaxes rules for traffic claiming to be "
+                   "internal (a documented, widespread misconfiguration class — see "
+                   "docs/RESEARCH_AND_ROADMAP.md). Run once with and once without this "
+                   "flag and diff the results.")
 def bypass_cmd(target, method, categories, points, api, bot, param, headers, depth, encoders_opt,
                max_chains, limit, all_chains, max_requests, workers, rate_delay, timeout,
                retries, insecure, proxy, block_status, block_regex, no_calibrate,
-               json_out, html_out, authorize, fail_on_bypass, learn, stats_file, oversize):
+               json_out, html_out, authorize, fail_on_bypass, learn, stats_file, oversize,
+               spoof_internal_ip):
     from .bypass import run_bypass  # local import keeps 'list' fast
     from . import report as report_mod
 
     _require_authorization(target, authorize)
     base_headers = _parse_headers(headers)
+    if spoof_internal_ip:
+        base_headers = {**INTERNAL_IP_SPOOF_HEADERS, **base_headers}
     if bot:
         point_list = ["useragent"]
     elif api:
@@ -444,6 +474,8 @@ def _print_legit(run) -> None:
     for r in run.results:
         if r.is_confirmed_false_positive:
             color, label = "red", "BLOCKED (false positive)"
+            if r.fp_class:
+                label += f" [{r.fp_class}]"
         elif r.is_ambiguous_false_positive:
             color, label = "yellow", "blocked (LOW CONFIDENCE — may be unrelated error)"
         elif r.verdict == "unresolved":
@@ -457,7 +489,16 @@ def _print_legit(run) -> None:
         f"[bold red]Confirmed false positives:[/] {len(run.confirmed_false_positives)}/{run.total_requests}   "
         f"[yellow]Ambiguous (low-confidence):[/] {len(run.ambiguous_false_positives)}")
     for r in run.confirmed_false_positives:
-        console.print(f"  [red]FALSE POSITIVE[/] {r.request.method} {r.request.url} -> status {r.status}")
+        tag = f" ({r.fp_class})" if r.fp_class else ""
+        console.print(f"  [red]FALSE POSITIVE[/]{tag} {r.request.method} {r.request.url} -> status {r.status}")
+    if run.structural_false_positives:
+        console.print(
+            f"  [bold red]{len(run.structural_false_positives)} structural[/]: same-shape retest "
+            f"also blocked — likely a rule affecting a whole class of real requests, not just this value.")
+    if run.value_specific_false_positives:
+        console.print(
+            f"  [yellow]{len(run.value_specific_false_positives)} value-specific[/]: same-shape "
+            f"retest passed — this particular value happened to resemble an attack pattern.")
     for r in run.ambiguous_false_positives:
         console.print(f"  [yellow]AMBIGUOUS[/] {r.request.method} {r.request.url} -> status {r.status} "
                       f"[dim](commonly an unrelated app/method error — verify before filing as a WAF bug)[/]")
@@ -696,15 +737,22 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
 @click.option("--authorize", is_flag=True)
 @click.option("--fail-on-bypass", is_flag=True)
 @click.option("--fail-on-block", is_flag=True, help="Also exit non-zero if --legit-file found a false positive.")
+@click.option("--spoof-internal-ip", is_flag=True,
+              help="Add X-Forwarded-For/X-Real-IP/X-Client-IP/True-Client-IP/"
+                   "X-Originating-IP: 127.0.0.1 to every request (every target, if "
+                   "--targets-file) — tests whether rules relax for traffic claiming "
+                   "to be internal. Run once with and once without and diff.")
 def scan_cmd(target, method, categories, points, api, bot, param, headers, depth, limit, max_chains,
              workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
              no_calibrate, no_wafw00f, legit_file, oversize, targets_file, json_out, html_out,
-             authorize, fail_on_bypass, fail_on_block):
+             authorize, fail_on_bypass, fail_on_block, spoof_internal_ip):
     from .legit import load_legit_requests
     from . import report as report_mod
     from .targets import TargetSpec, load_targets
 
     base_headers = _parse_headers(headers)
+    if spoof_internal_ip:
+        base_headers = {**INTERNAL_IP_SPOOF_HEADERS, **base_headers}
     if targets_file:
         target_specs = load_targets(targets_file)
         for t in target_specs:

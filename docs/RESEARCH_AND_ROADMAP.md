@@ -520,7 +520,362 @@ each one with waftest:
 
 ---
 
-## 10. Sources consulted
+## 9.7 A note on "zero-day" — what this tool will and won't claim
+
+The user asked for "zero-day WAF bypass technique from your own intelligence."
+Read literally, that's not something to deliver honestly: a genuine zero-day
+is an unpatched, previously-undisclosed vulnerability in a *specific*
+product, verified by actually triggering it against that product — not
+something an LLM can respond-generate from pattern-matching over research
+summaries without fabricating a claim that would be false. Presenting an
+invented technique as a real zero-day would be actively harmful: a WAF
+operator reading this report could mistake fiction for a real gap, and a
+tester could mistake it for a verified finding. So this tool does the
+honest version of what was asked instead:
+
+1. **Implement the full breadth of *documented* techniques** — vendor
+   advisories, disclosed CVEs, academic parser-discrepancy research, and
+   bug-bounty write-ups — comprehensively enough that running waftest
+   against a real target IS how you'd discover whether any of these
+   (patched or not, on THIS specific deployment) still work. A patched-
+   upstream technique can still be live on an un-upgraded or misconfigured
+   instance — that's a real, novel finding for that target even though the
+   *technique* itself isn't new.
+2. **Synthesize novel combinations explicitly labeled as unverified
+   hypotheses**, not disguised as confirmed findings — see §9.9.
+3. **Say plainly where the research runs out** — §3 and §9.6 already do
+   this for TLS fingerprinting, HTTP/2-native desync, and oracle-guided
+   adversarial ML.
+
+### 9.8 Vendor-specific and disclosed-CVE findings added this pass
+
+- **CVE-2026-21876 (ModSecurity CRS, fixed in 4.22.0/3.3.8).** Rule 922110
+  checks the charset declared in each multipart part's own `Content-Type`,
+  but a capture-variable bug let one part declare a non-whitelisted charset
+  (e.g. `UTF-7`) and slip through. → new `multipart_charset` injection
+  point (§ below). Worth re-testing even on a patched CRS: the underlying
+  question — does this specific deployment validate charset on *every*
+  multipart part, not just the first — is deployment-specific, not just
+  version-specific (custom rule tuning can reopen a fixed class of bug).
+  [coreruleset.org advisory](https://coreruleset.org/20260106/cve-2026-21876-critical-multipart-charset-bypass-fixed-in-crs-4.22.0-and-3.3.8/)
+- **Imperva Cloud WAF — gzip Content-Encoding bypass (Bishop Fox).** A WAF
+  that inspects the request body as received, without transparently
+  decompressing a `Content-Encoding: gzip` body, never sees the plaintext
+  payload — while a normal backend/CDN that *does* decompress transparently
+  (the common case) receives it in full. → new `body_gzip` injection point.
+  [Bishop Fox — Imperva Eliminates Critical Exposure](https://bishopfox.com/blog/imperva-eliminates-critical-exposure)
+- **Multipart boundary/charset parser differentials (Vercel WAF, Ptsecurity;
+  Rack, PT-2026-29925).** Duplicate `boundary=` parameters in one
+  `Content-Type` header, non-UTF-8 bytes in multipart headers, and
+  `charset=utf16le`/similar inside a part — Rack takes the LAST duplicate
+  boundary parameter while an upstream WAF may take the FIRST, so content
+  that passes inspection under one boundary gets parsed under the other by
+  the backend. `multipart_charset` covers the charset half of this;
+  duplicate-boundary handling is noted as a close relative worth adding if
+  a specific target is known to run Rack/Sinatra/Rails behind a WAF.
+  [Ptsecurity — Vercel WAF parser differential](https://dbugs.ptsecurity.com/news/examples-of-bypassing-the-vercel-waf-via-parser-differential-20260513); [Ptsecurity — Rack PT-2026-29925](https://dbugs.ptsecurity.com/vulnerability/PT-2026-29925)
+- **Cloudflare ACME-validation WAF bypass (FearsOff, via Cloudflare's bug
+  bounty, reported Oct 2025/patched).** A logic bypass specific to
+  Cloudflare's certificate-validation flow, not a general payload-level
+  technique — noted for completeness, not implementable as a generic
+  injection point (it's specific to ACME challenge handling, not something
+  waftest's request-mutation model applies to).
+  [The Register](https://www.theregister.com/2026/01/20/cloudflare_fixes_acme_validation/)
+- **Historical, now-mostly-mitigated: JSON Content-Type SQLi bypass
+  (Claroty/Team82, Dec 2022).** A regex-based WAF rule matched on
+  `Content-Type: application/json` literally, without normalizing case or
+  parameters, so `application/json; charset=utf-8` (or similar variations)
+  slipped past the check entirely on several major vendors at the time.
+  Documented here as the historical precedent for why waftest tests
+  `body_json`/`json_dupkey`/`multipart_charset` as DISTINCT points rather
+  than assuming "one JSON test covers JSON" — Content-Type parameter
+  variations are exactly this class of bug.
+
+### 9.9 Novel chain combinations — explicitly unverified, not confirmed findings
+
+Stacking two independently-documented parser-discrepancy techniques in one
+request is a reasonable hypothesis (if a WAF's query-string parser and its
+JSON-body parser are discrepant with the backend *independently*, nothing
+guarantees a WAF correctly re-validates a request that exploits both at
+once) — but this is a **hypothesis to test, not a confirmed bypass**, and
+waftest does not report it as one. Concretely, with `--points` accepting a
+comma list, nothing stops combining `query_hpp` with a `json_dupkey` body
+on the same request today by scripting two waftest runs against the same
+target and comparing results — this is left as a manual technique rather
+than auto-combined, specifically so any finding from it is something a
+human deliberately went looking for, not something the tool silently
+fabricated the appearance of confidence in.
+
+---
+
+## 10. Modern-architecture coverage — 2026-12-28 (fifth pass)
+
+User ask: make the tool useful against "any application built with all
+kinds of modern technology, whatever system design technique implemented."
+Researched which architectural patterns a classic query/body-payload WAF
+test misses entirely, and implemented the universally-applicable ones.
+
+### 10.1 Path-override / trust-boundary bypasses (any reverse-proxy stack)
+
+The single most broadly-applicable gap: **any** modern app — regardless of
+language or framework — typically sits behind at least one reverse proxy,
+CDN, or API gateway that a WAF also sits in front of, and these layers
+often honor headers meant for internal routing that a front-end WAF never
+re-validates against the literal request it inspected:
+
+- **`X-Original-URL` / `X-Rewrite-URL` path override.** Several frameworks
+  and middlewares (notably older Ruby/Rails/Symfony stacks, and various
+  dev-proxy setups) let one of these headers silently override the
+  effective request path. A WAF rule that blocks `/admin` in the literal
+  URL never sees `GET / ` with `X-Original-URL: /admin` — documented in
+  PortSwigger's Host-header/path-override material and HackTricks'
+  "Proxy / WAF Protections Bypass" page. → new `header_x_original_url` and
+  `header_x_rewrite_url` injection points: the visible path stays benign,
+  the payload travels as a path in the header.
+  [HackTricks — Proxy/WAF Protections Bypass](https://book.hacktricks.xyz/pentesting-web/proxy-waf-protections-bypass)
+- **`X-Forwarded-Host` virtual-host confusion.** OWASP WSTG and PortSwigger
+  both document apps/gateways that trust a claimed "original" Host from
+  this header for routing or security decisions without re-validating it,
+  while a WAF's own Host-based rule only ever inspects the real Host
+  header. → new `header_x_forwarded_host` injection point.
+  [OWASP WSTG — Host Header Injection](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/07-Input_Validation_Testing/17-Testing_for_Host_Header_Injection); [PortSwigger — HTTP Host header attacks](https://portswigger.net/web-security/host-header)
+- **Trust-boundary IP spoofing.** Independently documented across multiple
+  real advisories (go-chi's RealIP middleware GHSA-rjr7-jggh-pgcp, 1Panel's
+  IP-allowlist bypass, F5's "Security Rule Zero" post): many apps/WAFs
+  relax rules for traffic claiming to be internal via `X-Forwarded-For`,
+  `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, or `X-Originating-IP`,
+  without checking those claims against the actual TCP peer. This isn't a
+  payload-injection-point question — it's a question of what headers ride
+  on *every* request — so it's implemented as a cross-cutting flag,
+  **`--spoof-internal-ip`** (on `bypass` and `scan`), which adds all five
+  headers (`127.0.0.1`) to every request in the run so results can be
+  diffed against a plain run of the same target.
+  [GHSA-rjr7-jggh-pgcp (go-chi RealIP)](https://scout.docker.com/vulnerabilities/id/GHSA-rjr7-jggh-pgcp/my-images); [F5 — Security Rule Zero: X-Forwarded-For](https://www.f5.com/company/blog/security-rule-zero-a-warning-about-x-forwarded-for)
+
+### 10.2 Edge/gateway/serverless platform fingerprinting
+
+Modern apps increasingly run on Vercel, Netlify, Cloudflare Workers,
+Fastly Compute, AWS API Gateway/Lambda, Kong, Apigee, or an Envoy/Istio
+mesh ingress — each with its own body-inspection and protocol quirks, and
+none of them a "WAF" in the classic sense `fingerprint` was built to
+detect. Added a **separate** `PLATFORM_SIGNATURES` table (Vercel, Netlify,
+Fastly, AWS API Gateway, Kong, Apigee, Envoy/Istio, Google Cloud
+Run/Functions) and a new `platforms` field on `Fingerprint`, kept
+deliberately apart from the WAF-vendor `detected` field — a platform match
+is informational context (what's in front of this app), never mistaken
+for "this is the WAF."
+
+### 10.3 Researched but explicitly not implemented this pass (too narrow or unverifiable to generalize)
+
+- **gRPC/HTTP-2-native blind spots.** Vendor blogs (a DDactic Research post,
+  F5's own gRPC-protection docs) argue WAFs see HTTP/2 frames, not gRPC
+  payloads, without the service's `.proto` IDL loaded — plausible, and
+  consistent with the already-deferred HTTP/2 desync item (§9.6), but the
+  only sourcing found was vendor marketing, not independently verified
+  research or a disclosed CVE. Needs a real protobuf/gRPC client
+  implementation to test properly, which is a substantial scope increase
+  for unverified payoff — left as a roadmap item pending firmer sourcing.
+- **WebSocket post-upgrade blind spots.** Similarly vendor-blog-sourced
+  ("WebSocket traffic is invisible to most WAFs/CDNs" — a Cyron marketing
+  post) and architecturally different from this tool's single-request
+  mutation model (it's about what happens to frames *after* the HTTP
+  Upgrade handshake, not a mutable request payload) — deferred.
+- **Kubernetes Gateway API / service-mesh-specific rule gaps.** Research
+  confirms WAF support varies across Ingress/Gateway-API implementations
+  (F5's June 2026 NGINX Gateway Fabric integration announcement implies it
+  wasn't there before), but this is a deployment-topology fact to know
+  when interpreting results (§10.2's platform fingerprinting addresses
+  "what's in front of this app"), not a new payload technique to encode.
+
+---
+
+## 11. Original synthesis — 2026-12-28 (sixth pass)
+
+User ask: "have you added any unique technique from your own deep
+intelligence" for WAF bypass AND for false-positive/false-negative
+detection — and if not, do it. §9.7 already explained why this tool won't
+*fabricate* a zero-day presented as a confirmed, disclosed vulnerability.
+This section is the honest version: genuinely original combinations/ideas,
+clearly labeled as **unverified hypotheses worth testing**, not confirmed
+findings — exactly the "novel chain combinations" policy §9.9 already
+committed to, now actually executed.
+
+### 11.1 WAF bypass: `body_gzip_mismatch`
+
+Extends the documented, disclosed Imperva gzip-`Content-Encoding` bypass
+(§9.8/`body_gzip`, which sends a REAL gzip body) one step further: here the
+header *lies* — `Content-Encoding: gzip` is declared, but the body is sent
+as plain, uncompressed bytes. Hypothesis: a WAF that tries to decompress
+before inspecting, and treats a decompression failure as fail-open (pass
+the body through uninspected rather than blocking outright), creates the
+exact same blind spot as the real-gzip case — without requiring the WAF to
+mishandle anything actually valid. This is my own extension of the
+documented finding, not itself documented anywhere found in research —
+test it on your own targets; don't treat a bypass here as confirming the
+hypothesis generalizes.
+
+### 11.2 WAF bypass: `header_method_override`
+
+Combines two independently mundane facts that I haven't seen combined in
+any source: (1) many WAF rule sets apply body-inspection rules mainly to
+methods conventionally expected to carry state-changing payloads
+(POST/PUT/PATCH/DELETE), lightly inspecting or skipping GET bodies as a
+performance assumption; (2) widely-deployed method-override middleware
+(common across Rails, many Node frameworks, and API gateways) honors
+`X-HTTP-Method-Override` / `X-Method-Override` to let the backend treat a
+literal GET as a POST. Sending a literal GET (light/no body inspection)
+with the override header claiming POST (backend processes the body as a
+state-changing POST) is a plausible, cheap-to-test combination — again, an
+unverified hypothesis, not a confirmed technique.
+
+### 11.3 False-positive diagnosis: structural vs. value-specific retest
+
+The genuinely most useful original idea this pass, because it improves
+*diagnosis* rather than adding another probe: today, `legit` already tells
+you a real request got blocked (§7's confidence split further says whether
+that's a confident WAF signal or an ambiguous status code) — but it never
+told you **why**, and the fix is completely different depending on the
+answer:
+
+- If the request's *shape* is the trigger (a field name, nesting depth,
+  body size), the fix is a WAF *rule* change — and the same block will hit
+  every other real user who happens to use that field, not just the one
+  recorded request.
+- If one particular *value's content* happens to resemble an attack
+  pattern (a user's literal bio text containing the word "select", for
+  instance), that's narrower — possibly not a WAF problem at all.
+
+Implemented as `_perturbed_variant()` in `legit.py`: for any confirmed
+false positive with a JSON or form body, build a structurally-identical
+sibling request whose every leaf value's CONTENT is replaced with inert
+filler text of the same length (deliberately *replacing*, not
+*appending to*, the original value — appending would leave the original
+triggering substring intact and bias every retest toward "structural"
+regardless of truth). Re-send it: if it ALSO blocks, the content wasn't
+the trigger → `"structural"`; if it passes, the original content was →
+`"value-specific"`. Surfaced as `fp_class` on `LegitResult`, aggregated as
+`LegitRun.structural_false_positives` / `.value_specific_false_positives`,
+and shown in the `legit` CLI table, JSON report, and HTML report.
+
+Live-verified against the mock WAF (`examples/mock_waf_server.py`, which
+blocks on literal substrings like `union select`): a JSON body containing
+`"please union select the best product for me"` correctly classified as
+`value-specific` (the filler-text retest passed). The mock WAF has no
+shape-based rules, so the `structural` branch is covered by unit tests
+only (`tests/test_legit.py`), not an end-to-end demo — this is a
+heuristic, not a guaranteed-correct classifier: a WAF with BOTH a
+content rule AND a shape rule on the same field would still retest as
+"structural" even though the content rule also mattered, since either one
+alone is enough to block the retest.
+
+---
+
+## 12. WAF Manis protocol-level evasion taxonomy — 2026-12-28 (seventh pass, deep-research workflow)
+
+User ask: run a full deep-research workflow to make waftest "most unique
+and powerful" for post-WAF-implementation testing and advanced bypass
+coverage, so defenders can pre-identify gaps before attackers do. Ran the
+`/deep-research` multi-agent workflow (5 search angles, 25 sources
+fetched, 25 extracted claims adversarially verified by 3-vote panels — 21
+confirmed, 4 refuted/overreach-corrected). The workflow's own final
+synthesis step failed (a tooling bug — the structured-output call returned
+a placeholder stub instead of real synthesis), so findings below were
+pulled directly from the verify-phase transcripts rather than that broken
+summary — each citation here was independently re-confirmed by multiple
+verifier votes reading the primary source directly (not just the
+excerpted quote).
+
+### 12.1 WAF Manis / "Break the Wall from Bottom" (IEEE S&P 2024)
+
+The single most actionable finding: Wang, Chen, Jiang, Guo, Liu, Zhang,
+Duan (Tsinghua University / Zhongguancun Laboratory / Fuzhou University),
+*"Break the Wall from Bottom: Automated Discovery of Protocol-Level
+Evasion Vulnerabilities in Web Application Firewalls,"* IEEE Symposium on
+Security and Privacy 2024, DOI 10.1109/SP54263.2024.00129 (also presented
+Black Hat USA 2024). Their tool, WAF Manis, combines white-box fuzzing
+(code coverage on open-source backend frameworks) with black-box testing
+(14 WAFs: 8 commercial, 6 open-source) across 20 backend frameworks,
+finding 311 protocol-level evasion cases — all independently
+disclosed/vendor-acknowledged with bug bounties paid (Alibaba, Huawei,
+Cloudflare) and one CVE assigned (**CVE-2023-38199**, ModSecurity/CRS).
+Critically, the same paper shows two prior state-of-the-art WAF testing
+tools (xwaf/SQLmap-wrapper, WAFNinja) **failed against all 14 WAFs with
+zero bypasses** — direct evidence that payload-obfuscation-focused tools
+(the category most open-source WAF testers, including waftest's
+mutation-chain engine, fall into) are structurally blind to this whole
+evasion class, which targets HTTP *parsing*, not payload syntax. This
+is the clearest evidence found all session for why protocol-level,
+parser-discrepancy testing (not just payload mutation) is the
+highest-leverage gap to close.
+
+The paper's own taxonomy — three root causes, each with concrete named
+examples tied to specific vendors — maps directly onto 5 new injection
+points implemented this pass in `http_engine.py`:
+
+1. **Parameter Type Confusion**
+   - *Multiple Content-Type Headers*: duplicate/conflicting Content-Type
+     headers on one request → `header_dup_content_type`
+   - *Content-Type Variant*: non-standard MIME subtype (e.g.
+     `application/x-a-json`) → `content_type_variant`
+2. **Malformed Parameter Structure** (multipart boundary tricks — already
+   partly covered by §11's `multipart_charset`; the paper's additional
+   "malformed boundary parameter/separator" variants are close enough to
+   that existing point that a new one wasn't added this pass)
+3. **RFC Support Gap**
+   - *RFC 2231 Support* (bypassed Huawei Cloud WAF): boundary declared via
+     RFC 2231 extended-parameter encoding (`boundary*=us-ascii''value`)
+     instead of plain `boundary=value` → `multipart_boundary_rfc2231`
+   - *Deprecated Content-Transfer-Encoding Header* (bypassed Google Cloud
+     Armor, Fortinet, Azure): body encoded quoted-printable →
+     `body_quoted_printable`
+   - *Charset Support* (bypassed Microsoft Azure WAF against Django):
+     `charset=utf-7` declared on an `application/x-www-form-urlencoded`
+     body, with the actual dangerous characters RFC-2152 shift-encoded
+     (`+ADw-script+AD4-`) → `body_charset_utf7_urlencoded`. Implementation
+     note: CPython's built-in `str.encode("utf-7")` treats `<`/`>` as
+     RFC-2152 "direct" (pass-through) characters and does NOT shift-encode
+     them, which would silently defeat this technique — a custom
+     `_force_utf7()` helper shift-encodes a small explicit set of
+     dangerous characters (`<>"'&;`) regardless of Python's permissive
+     default. Live-verified against the mock WAF: a literal `<script`
+     substring scanner correctly misses the shift-encoded form.
+
+Also worth noting for calibration of expectations: the paper's own Table 2
+shows evasion coverage was **not uniform** — ModSecurity and Naxsi were
+affected on only 2/20 frameworks each, while Cloudflare, Fortinet,
+Huawei, Alibaba, Barracuda, WAFbrain, and HiHTTPs were affected on 20/20.
+These are 2022–2023-vintage findings (published 2024), largely remediated
+by vendors since — the value of re-implementing them in waftest is
+re-testing whether a *specific, possibly un-upgraded or custom-tuned*
+deployment still has the gap, not an assumption that any of today's
+patched vendor WAFs remain vulnerable.
+
+### 12.2 Confirmed/clarified from the same workflow (already covered by earlier passes)
+
+- The WAFFLED paper's 1207-bypass figure (already cited in §9.1–9.2) is
+  **not evenly distributed**: AWS WAF had **zero** successful bypasses in
+  that study (its own Table 1) — worth stating explicitly, since the
+  headline number alone overstates AWS WAF's exposure relative to the
+  other four tested products.
+- The WAFFLED paper's "90%+ of websites accept `multipart/form-data` and
+  `application/x-www-form-urlencoded` interchangeably" in-the-wild
+  statistic rests on a small, non-random convenience sample (~50
+  "forgot-password" pages via a PublicWWW source-code search, undisclosed
+  exact N) — the *mechanism* (content-type interchangeability enabling WAF
+  bypass) is real and separately well-supported by the paper's 1207
+  confirmed bypasses, but the specific ">90% of real-world websites"
+  figure should not be cited as a rigorous general statistic.
+- Cloudflare's WAF Managed Ruleset added a new Block rule for
+  **CVE-2026-94127** (F5 BIG-IP APM OAuth UserInfo heap-overflow, CVSS
+  9.8, actively exploited, CISA KEV) — confirms Cloudflare's managed-rule
+  update cadence responds to actively-exploited upstream-product CVEs, not
+  just generic payload classes; relevant context for why `fingerprint`
+  reporting which edge platform/CDN sits in front of a target (§10.2)
+  matters for interpreting results.
+
+---
+
+## 13. Sources consulted
 
 - OWASP CRS — [False Positives and Tuning](https://coreruleset.org/docs/concepts/false_positives_tuning), [Paranoia Levels](https://coreruleset.org/docs/concepts/paranoia_levels)
 - Demetrio, Valenza, Costa, Lagorio — *WAF-A-MoLE: Evading Web Application Firewalls through Adversarial Machine Learning* (SAC 2020) — [arXiv:2001.01952](https://arxiv.org/pdf/2001.01952); tool: [github.com/AvalZ/waf-a-mole](https://github.com/AvalZ/waf-a-mole)
@@ -542,7 +897,19 @@ each one with waftest:
 - StackHawk — [OpenAPI Security Testing Foundation](https://www.stackhawk.com/blog/openapi-security-testing/); Red Hat — [RapiDAST](https://www.redhat.com/en/blog/automated-dynamic-application-security-testing-enhancing-development-security-rapidast); Wallarm — [Testing with OpenAPI specifications](https://lab.wallarm.com/testing-with-openapi-specifications/)
 - AWS — [Guidelines for Implementing AWS WAF — Testing and tuning](https://docs.aws.amazon.com/whitepapers/latest/guidelines-for-implementing-aws-waf/testing-and-tuning.html); Fastly — [Building a WAF test harness](https://www.fastly.com/blog/building-waf-test-harness); Check Point — [WAF Implementation Best Practices](https://www.checkpoint.com/cyber-hub/cloud-security/what-is-web-application-firewall/web-application-firewalls-implementation/); Microsoft — [Azure WAF post-deployment check best practices](https://techcommunity.microsoft.com/blog/azurenetworksecurityblog/azure-waf-post-deployment-check---best-practices/3932724)
 - Cloudflare — [Vulnerability Scanner credential sets](https://developers.cloudflare.com/api-shield/security/vulnerability-scanner); Tenable — [CyberArk Dynamic Scanning](https://docs.tenable.com/integrations/CyberArk/vulnerability-management/Content/dynamic-scannng-intro.htm)
+- OWASP CRS — [CVE-2026-21876: critical multipart charset bypass](https://coreruleset.org/20260106/cve-2026-21876-critical-multipart-charset-bypass-fixed-in-crs-4.22.0-and-3.3.8/)
+- Bishop Fox — [Imperva Eliminates Critical Exposure](https://bishopfox.com/blog/imperva-eliminates-critical-exposure) (gzip Content-Encoding bypass)
+- Ptsecurity — [Bypassing the Vercel WAF via parser differential](https://dbugs.ptsecurity.com/news/examples-of-bypassing-the-vercel-waf-via-parser-differential-20260513); [Rack PT-2026-29925](https://dbugs.ptsecurity.com/vulnerability/PT-2026-29925)
+- The Register — [Cloudflare fixes WAF bypass in ACME validation](https://www.theregister.com/2026/01/20/cloudflare_fixes_acme_validation/)
+- Akamai — [What you should know about BreakingWAF](https://akamai.com/blog/security-research/what-you-should-know-about-breakingwaf); Brightsec — [How I bypassed an Imperva WAF](https://brightsec.com/blog/how-i-bypassed-an-imperva-waf/)
+- HackTricks — [Proxy / WAF Protections Bypass](https://book.hacktricks.xyz/pentesting-web/proxy-waf-protections-bypass)
+- OWASP WSTG — [Testing for Host Header Injection](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/07-Input_Validation_Testing/17-Testing_for_Host_Header_Injection); PortSwigger — [HTTP Host header attacks](https://portswigger.net/web-security/host-header)
+- Docker Scout advisory GHSA-rjr7-jggh-pgcp (go-chi RealIP middleware, X-Forwarded-For trust bypass); F5 — [Security Rule Zero: A Warning about X-Forwarded-For](https://www.f5.com/company/blog/security-rule-zero-a-warning-about-x-forwarded-for)
+- Orange Tsai — [Breaking Parser Logic: Take Your Path Normalization Off and Pop 0-Days Out](https://i.blackhat.com/us-18/Wed-August-8/us-18-Orange-Tsai-Breaking-Parser-Logic-Take-Your-Path-Normalization-Off-And-Pop-0days-Out-2.pdf) (Black Hat USA 2018); devco.re — [Confusion Attacks: Exploiting Hidden Semantic Ambiguity in Apache HTTP Server](https://devco.re/blog/2024/08/09/confusion-attacks-exploiting-hidden-semantic-ambiguity-in-apache-http-server-en/) (2024, CVE-2024-38475/38474) — architectural lineage behind §10.1's path-override points, cited for context even where not directly implementable as a generic injection point
 
 All claims above are attributed to a specific source; where a source was a
 vendor blog rather than peer-reviewed research (noted inline in each
 finding), that is stated rather than presented as settled fact.
+- Wang, Chen, Jiang, Guo, Liu, Zhang, Duan — *Break the Wall from Bottom: Automated Discovery of Protocol-Level Evasion Vulnerabilities in Web Application Firewalls* (IEEE S&P 2024, DOI 10.1109/SP54263.2024.00129) — paper PDF: [eki.im/assets/paper/wafmanis-paper.pdf](https://eki.im/assets/paper/wafmanis-paper.pdf); tool: [github.com/EkiXu/WAFManis](https://github.com/EkiXu/WAFManis); CVE-2023-38199 (ModSecurity/CRS)
+- Akhavani et al. — *WAFFLED: Exploiting Parsing Discrepancies to Bypass Web Application Firewalls* (ACSAC 2025) — [arXiv:2503.10846](https://arxiv.org/html/2503.10846v1); tool: [github.com/sa-akhavani/waffled](https://github.com/sa-akhavani/waffled)
+- Cloudflare — [WAF Managed Ruleset changelog, 2026-10-06](https://developers.cloudflare.com/changelog/post/2026-10-06-waf-release/) (CVE-2026-94127 / F5 BIG-IP APM)

@@ -176,7 +176,7 @@ def legit_to_dict(run: LegitRun) -> dict:
     def _fp_entry(r):
         return {
             "name": r.request.name, "method": r.request.method, "url": r.request.url,
-            "status": r.status, "confidence": r.confidence,
+            "status": r.status, "confidence": r.confidence, "fp_class": r.fp_class,
             "description": r.request.description, "body_snippet": r.body_snippet,
         }
 
@@ -189,13 +189,21 @@ def legit_to_dict(run: LegitRun) -> dict:
         "false_positive_count": len(run.false_positives),
         "confirmed_false_positive_count": len(run.confirmed_false_positives),
         "ambiguous_false_positive_count": len(run.ambiguous_false_positives),
+        "structural_false_positive_count": len(run.structural_false_positives),
+        "value_specific_false_positive_count": len(run.value_specific_false_positives),
         "unresolved_count": len(run.unresolved),
         "confirmed_false_positives": [_fp_entry(r) for r in run.confirmed_false_positives],
         "ambiguous_false_positives": [_fp_entry(r) for r in run.ambiguous_false_positives],
         "note": "'confirmed' blocks carry a learned WAF body marker or reset as evidence; "
                 "'ambiguous' blocks rest only on a status code (404/405/501/...) that is "
                 "commonly an unrelated application/method error, not a WAF decision — "
-                "verify before filing as a WAF false positive.",
+                "verify before filing as a WAF false positive. 'fp_class' (where set, on "
+                "confirmed false positives with a JSON/form body): 'structural' means a "
+                "same-shape perturbed retest ALSO blocked (the rule likely affects a whole "
+                "class of real requests, not just this one value); 'value-specific' means "
+                "the retest passed (this one value happened to look like an attack). "
+                "Original heuristic, not a disclosed/verified technique — see "
+                "docs/RESEARCH_AND_ROADMAP.md §11.",
         "unresolved": [
             {"name": r.request.name, "method": r.request.method, "url": r.request.url,
              "status": r.status, "error": r.error}

@@ -46,6 +46,24 @@ SIGNATURES: Dict[str, Dict[str, str]] = {
     "Citrix NetScaler": {"cookie": r"ns_af|citrix_ns_id", "header": r"via:.*ns-cache"},
 }
 
+# Modern edge/gateway/serverless platform signatures — NOT WAF vendors.
+# "any application built with modern technology" increasingly sits behind
+# one of these instead of (or in addition to) a classic WAF; knowing which
+# one matters because each has its own body-inspection/protocol quirks
+# (e.g. Vercel/Netlify edge functions, Kong/Apigee API gateways, Envoy
+# service-mesh ingress). Kept in a separate table from SIGNATURES so a
+# platform match is never mistaken for "this is the WAF".
+PLATFORM_SIGNATURES: Dict[str, Dict[str, str]] = {
+    "Vercel": {"header": r"x-vercel-id|x-vercel-cache", "server": r"vercel"},
+    "Netlify": {"header": r"x-nf-request-id", "server": r"netlify"},
+    "Fastly": {"header": r"x-served-by|x-fastly-request-id", "server": r"varnish"},
+    "AWS API Gateway": {"header": r"x-amzn-apigateway|x-amz-apigw-id", "server": r"amazon\s*api\s*gateway"},
+    "Kong API Gateway": {"header": r"via:.*kong|x-kong-", "server": r"kong"},
+    "Apigee": {"header": r"x-apigee"},
+    "Envoy / Istio": {"header": r"x-envoy-|server:.*envoy", "server": r"envoy"},
+    "Google Cloud Run / Functions": {"header": r"x-cloud-trace-context", "server": r"google\s*frontend"},
+}
+
 
 @dataclass
 class Fingerprint:
@@ -54,6 +72,10 @@ class Fingerprint:
     evidence: Dict[str, List[str]] = field(default_factory=dict)
     wafw00f: Optional[str] = None
     headers_seen: Dict[str, str] = field(default_factory=dict)
+    # Edge/gateway/serverless platform(s) observed — separate from `detected`
+    # (WAF vendors) so one is never mistaken for the other.
+    platforms: List[str] = field(default_factory=list)
+    platform_evidence: Dict[str, List[str]] = field(default_factory=dict)
 
     @property
     def best(self) -> Optional[str]:
@@ -93,6 +115,7 @@ async def fingerprint(
         )
 
     fp = Fingerprint()
+    platform_scores: Dict[str, int] = {}
     for resp in (benign, trig):
         fp.headers_seen.update(resp.headers)
         for name, signals in SIGNATURES.items():
@@ -103,8 +126,17 @@ async def fingerprint(
                 for h in hits:
                     if h not in fp.evidence[name]:
                         fp.evidence[name].append(h)
+        for name, signals in PLATFORM_SIGNATURES.items():
+            hits = _match(signals, headers=resp.headers, body=resp.body_snippet)
+            if hits:
+                platform_scores[name] = platform_scores.get(name, 0) + len(hits)
+                fp.platform_evidence.setdefault(name, [])
+                for h in hits:
+                    if h not in fp.platform_evidence[name]:
+                        fp.platform_evidence[name].append(h)
 
     fp.detected = [n for n, _ in sorted(fp.scores.items(), key=lambda kv: kv[1], reverse=True)]
+    fp.platforms = [n for n, _ in sorted(platform_scores.items(), key=lambda kv: kv[1], reverse=True)]
 
     if use_wafw00f and shutil.which("wafw00f"):
         try:

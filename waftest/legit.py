@@ -48,6 +48,10 @@ class LegitResult:
     body_snippet: str
     error: Optional[str]
     confidence: str = "high"   # "high" | "low" — see classify.block_confidence
+    # "structural" | "value-specific" | None — see _perturbed_variant(); set
+    # only for confirmed false positives, where a cheap one-request retest
+    # was possible (json_body or data present).
+    fp_class: Optional[str] = None
 
     @property
     def is_false_positive(self) -> bool:
@@ -92,6 +96,23 @@ class LegitRun:
         it may be that the endpoint/method in this request spec is simply
         wrong, not that the WAF blocked anything."""
         return [r for r in self.results if r.is_ambiguous_false_positive]
+
+    @property
+    def structural_false_positives(self) -> List[LegitResult]:
+        """Confirmed false positives whose perturbation retest (see
+        _perturbed_variant) ALSO got blocked — the request's SHAPE, not one
+        particular value, triggers the rule. Needs a WAF rule fix; likely
+        affects every real request of this shape, not just this recorded
+        one. Original synthesis — a heuristic, not a certainty; see
+        docs/RESEARCH_AND_ROADMAP.md §11."""
+        return [r for r in self.results if r.fp_class == "structural"]
+
+    @property
+    def value_specific_false_positives(self) -> List[LegitResult]:
+        """Confirmed false positives whose perturbation retest PASSED — this
+        one recorded value happened to resemble an attack pattern; changing
+        just that value might resolve it without any WAF rule change."""
+        return [r for r in self.results if r.fp_class == "value-specific"]
 
     @property
     def passed(self) -> List[LegitResult]:
@@ -224,6 +245,71 @@ def _build_kwargs(req: LegitRequest, target: Optional[str], base_headers: Option
     return kwargs
 
 
+#: Inert filler text with no attack-shaped substrings, used to replace a
+#: string value's CONTENT (not append to it) while keeping its rough length —
+#: appending would leave any literal triggering substring intact in the
+#: original value, which would bias every retest toward "structural" and
+#: never actually test whether the value's *content* was the trigger.
+_FILLER_TEXT = ("lorem ipsum dolor sit amet consectetur adipiscing elit sed "
+                "do eiusmod tempor incididunt ut labore et dolore magna aliqua")
+
+
+def _perturb(value: Any) -> Any:
+    """Change a JSON-ish value's CONTENT while keeping its type and rough
+    shape (length, for strings) — used by _perturbed_variant to build a
+    structurally-identical sibling request whose content is unrelated to
+    the original."""
+    if isinstance(value, bool):
+        return value  # True/False: no meaningful "different but still valid" value
+    if isinstance(value, int):
+        return value + 1
+    if isinstance(value, float):
+        return value + 1.0
+    if isinstance(value, str):
+        if not value:
+            return value
+        filler = (_FILLER_TEXT * (len(value) // len(_FILLER_TEXT) + 1))[:len(value)]
+        return filler if filler != value else filler[:-1] + "x"
+    if isinstance(value, list):
+        return [_perturb(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _perturb(v) for k, v in value.items()}
+    return value
+
+
+def _perturbed_variant(req: LegitRequest) -> Optional[LegitRequest]:
+    """Original synthesis (not from a disclosed source — a heuristic, not a
+    confirmed technique; see docs/RESEARCH_AND_ROADMAP.md §11): when a real
+    request is confirmed blocked, it's ambiguous WHY. Either the request's
+    *shape* triggers a rule (field name, nesting depth, body size — would
+    block an entire class of real, varying user input), or one particular
+    *value's content* in this one recorded request happens to resemble an
+    attack pattern (e.g. a user's literal bio text containing "select" or
+    "<script>"-looking copy). These need different fixes, so it's worth
+    telling them apart. This builds a structurally-identical sibling with
+    every leaf value's CONTENT replaced (not appended-to — see _FILLER_TEXT)
+    while its type/length-class is kept — if run_legit's retest of it ALSO
+    blocks, the content wasn't the trigger, so the shape is ("structural");
+    if it passes, the original content was ("value-specific"). Only
+    possible when json_body or data is set (raw `content`/`files` are too
+    fragile to mutate safely) — returns None otherwise, or if nothing in
+    the body was perturbable (e.g. all-boolean).
+    """
+    if req.json_body is not None:
+        new_body = _perturb(req.json_body)
+        if new_body == req.json_body:
+            return None
+        return LegitRequest(name=req.name + " (perturbed)", method=req.method, url=req.url,
+                             headers=req.headers, json_body=new_body, description=req.description)
+    if req.data is not None:
+        new_data = _perturb(req.data)
+        if new_data == req.data:
+            return None
+        return LegitRequest(name=req.name + " (perturbed)", method=req.method, url=req.url,
+                             headers=req.headers, data=new_data, description=req.description)
+    return None
+
+
 async def run_legit(
     engine: Engine,
     requests: List[LegitRequest],
@@ -242,11 +328,19 @@ async def run_legit(
             resp: ResponseRecord = await engine.send(client, **kwargs)
             v = classify(resp, sig)
             confidence = block_confidence(resp, sig) if v == Verdict.BLOCKED else "high"
-            run.results.append(LegitResult(
+            result = LegitResult(
                 request=req, status=resp.status, verdict=v.value,
                 body_snippet=resp.body_snippet[:200], error=resp.error,
                 confidence=confidence,
-            ))
+            )
+            if result.is_confirmed_false_positive:
+                variant = _perturbed_variant(req)
+                if variant is not None:
+                    vkwargs = _build_kwargs(variant, target, base_headers)
+                    vresp: ResponseRecord = await engine.send(client, **vkwargs)
+                    v2 = classify(vresp, sig)
+                    result.fp_class = "structural" if v2 == Verdict.BLOCKED else "value-specific"
+            run.results.append(result)
             if progress_cb:
                 progress_cb(req, v)
 

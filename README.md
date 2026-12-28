@@ -146,16 +146,81 @@ waftest bypass --target http://127.0.0.1:8080/search --authorize --limit 10
   case/whitespace tricks, JSON `$`-operator escaping, **GraphQL-specific
   evasion** (whitespace variation, alias wrapping, introspection-keyword
   character insertion, nested-argument relocation), …
-- **Injection points (16):** query, body_form, body_json, header, useragent,
+- **Injection points (28):** query, body_form, body_json, header, useragent,
   cookie, path, **json_nested, json_array, json_key, xml_body, soap_body,
-  graphql, multipart, json_dupkey** (API-shaped; use `--api`), plus
-  **`query_hpp`** — two research-grounded parser-discrepancy techniques:
-  `query_hpp` splits the payload across duplicate query parameters (HTTP
-  Parameter Pollution — different backends reassemble duplicates
-  differently); `json_dupkey` sends a JSON body with the same key twice (a
-  decoy value, then the payload — WAF and backend JSON parsers don't always
-  agree on which occurrence wins). See
-  [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §9.1–9.2.
+  graphql, multipart, json_dupkey, multipart_charset, body_gzip**
+  (API-shaped; use `--api`), plus **`query_hpp`, `header_x_original_url`,
+  `header_x_rewrite_url`, `header_x_forwarded_host`, `body_gzip_mismatch`,
+  `header_method_override`, `header_dup_content_type`,
+  `content_type_variant`, `multipart_boundary_rfc2231`,
+  `body_quoted_printable`, `body_charset_utf7_urlencoded`**. Thirteen of
+  these are research-grounded parser/trust-boundary-discrepancy
+  techniques, each tied to real, citable vendor/academic findings (not
+  guesses); two more (`body_gzip_mismatch`, `header_method_override`) are
+  **original synthesis — unverified hypotheses, not disclosed/confirmed
+  techniques**, explained and labeled as such in
+  [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §11:
+  - `query_hpp` — HTTP Parameter Pollution: payload split across duplicate
+    query parameters (different backends reassemble duplicates differently)
+  - `json_dupkey` — a JSON body with the same key twice: a decoy value,
+    then the payload (WAF vs. backend JSON parsers don't always agree on
+    which occurrence wins — WAFFLED, arXiv:2503.10846)
+  - `multipart_charset` — a multipart part declaring an exotic charset
+    (`utf-7`) in its own `Content-Type`, the specific class of bug behind
+    **CVE-2026-21876** in ModSecurity CRS (fixed in 4.22.0/3.3.8 — worth
+    re-testing on any deployment regardless, since custom rule tuning can
+    reopen a fixed bug class)
+  - `body_gzip` — a `Content-Encoding: gzip`-compressed body; a WAF that
+    doesn't transparently decompress it never inspects the payload at all
+    (the documented Imperva Cloud WAF gzip bypass, via Bishop Fox)
+  - `header_x_original_url` / `header_x_rewrite_url` — the visible path
+    stays benign; the payload rides as a path in one of these headers,
+    which many reverse-proxy/framework stacks honor for internal routing
+    but a WAF never re-inspects (Orange Tsai's path-normalization research
+    lineage; documented in PortSwigger/HackTricks)
+  - `header_x_forwarded_host` — payload as a claimed "original" Host some
+    stacks trust for routing/security decisions without re-validating it
+    (OWASP WSTG, PortSwigger)
+  - `body_gzip_mismatch` *(original synthesis)* — declares
+    `Content-Encoding: gzip` but sends a PLAIN (not actually gzipped) body;
+    extends the documented real-gzip Imperva bypass one step further —
+    testing whether a decompression failure fails open
+  - `header_method_override` *(original synthesis)* — a literal GET with
+    `X-HTTP-Method-Override: POST`; testing whether a WAF's method-scoped
+    body inspection (light/skipped on GET) gets bypassed when
+    method-override middleware makes the backend treat it as POST
+  - `header_dup_content_type` / `content_type_variant` / `body_quoted_printable`
+    / `multipart_boundary_rfc2231` / `body_charset_utf7_urlencoded` — the
+    protocol-level evasion taxonomy from **WAF Manis / "Break the Wall
+    from Bottom"** (IEEE S&P 2024, DOI 10.1109/SP54263.2024.00129): 311
+    disclosed evasion cases across 14 WAFs (incl. Cloudflare, Azure,
+    Google Cloud Armor, Fortinet, Huawei Cloud), with the same paper
+    showing two prior SOTA WAF-testing tools (xwaf, WAFNinja) found
+    **zero** bypasses against any of those 14 — direct evidence that
+    payload-obfuscation-only tools are structurally blind to this whole
+    class, which targets HTTP *parsing*, not payload syntax. See
+    [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §12.1
+    for the per-technique vendor attribution and a Python-`utf-7`-codec
+    implementation gotcha worth knowing about if you extend this.
+
+  **`--spoof-internal-ip`** (on `bypass`/`scan`) is a cross-cutting flag,
+  not a point: it adds `X-Forwarded-For`/`X-Real-IP`/`X-Client-IP`/
+  `True-Client-IP`/`X-Originating-IP: 127.0.0.1` to every request in the
+  run, since several real advisories (go-chi's RealIP middleware, 1Panel,
+  F5's "Security Rule Zero") document apps/WAFs relaxing rules for traffic
+  claiming to be internal without checking it against the real TCP peer.
+  Run once with and once without, and diff.
+
+  `fingerprint` also now reports **edge/gateway/serverless platforms**
+  (Vercel, Netlify, Fastly, AWS API Gateway, Kong, Apigee, Envoy/Istio,
+  Google Cloud Run/Functions) separately from WAF vendors — useful context
+  for "what's actually in front of this app," never conflated with "this
+  is the WAF."
+
+  See [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §9.1–9.2,
+  §9.8, and §10 for full citations, and §9.7 for an explicit, honest note on
+  why this tool implements *documented* techniques comprehensively rather
+  than fabricating "zero-day" claims.
 
 ## Key options (`bypass`)
 
@@ -338,6 +403,19 @@ and replay it"* — see [coreruleset.org](https://coreruleset.org/docs/concepts/
    touched. Report it as an ambiguous result and go check the request itself
    first.
 
+   Every **confirmed** false positive with a JSON or form body also gets an
+   automatic one-request retest (original synthesis — a heuristic, not a
+   disclosed technique; see
+   [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §11.3): a
+   structurally-identical sibling request with every value's content
+   replaced by inert filler text of the same length. If the retest ALSO
+   blocks, the request's *shape* is the trigger (`"structural"` —  a WAF
+   *rule* fix is needed, and it likely affects every real user hitting that
+   field, not just this one request); if it passes, the original *value's
+   content* was (`"value-specific"` — narrower, possibly not a WAF problem
+   at all). Shown as `(structural)`/`(value-specific)` next to each
+   confirmed false positive, and as `fp_class` in the JSON report.
+
 ```bash
 waftest legit --file my_real_requests.yaml --target https://staging.yourapp.com \
     --header "Authorization: Bearer <test-token>" --authorize \
@@ -466,6 +544,26 @@ names like "passed"/"blocked".
       ranked comparison report — see §9.4.
 - [x] **HTTP Parameter Pollution (`query_hpp`) and JSON parser-discrepancy
       (`json_dupkey`) injection points** — §9.1–9.2.
+- [x] **Multipart charset confusion (`multipart_charset`, the CVE-2026-21876
+      bug class) and gzip Content-Encoding confusion (`body_gzip`, the
+      documented Imperva bypass) injection points** — §9.8.
+- [x] **Path-override (`header_x_original_url`/`header_x_rewrite_url`) and
+      Host-confusion (`header_x_forwarded_host`) injection points, plus
+      cross-cutting `--spoof-internal-ip` trust-boundary flag, plus
+      edge/gateway/serverless platform fingerprinting** — §10.
+- [ ] gRPC/HTTP-2-native and WebSocket post-upgrade blind spots — researched,
+      sourcing was vendor-marketing-only (no independent verification or
+      disclosed CVE found), deliberately deferred pending firmer evidence
+      or a concrete target — §10.3.
+- [x] **Original-synthesis WAF bypass techniques (`body_gzip_mismatch`,
+      `header_method_override`) and false-positive structural/value-specific
+      diagnosis retest — explicitly labeled as unverified hypotheses /
+      heuristics, not confirmed or disclosed techniques** — §11.
+- [x] **WAF Manis / "Break the Wall from Bottom" (IEEE S&P 2024) protocol-
+      level evasion taxonomy: `header_dup_content_type`,
+      `content_type_variant`, `multipart_boundary_rfc2231`,
+      `body_quoted_printable`, `body_charset_utf7_urlencoded`** — §12.1,
+      found via the `/deep-research` workflow.
 - [ ] Origin-IP-exposure check (`waftest origin-check`, passive-OSINT-only,
       its own consent gate) — researched, design sketched, not yet built
       (§6.2 — deliberately deferred: different trust model than the rest of

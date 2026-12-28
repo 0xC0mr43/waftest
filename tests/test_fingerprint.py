@@ -1,5 +1,5 @@
 """Tests for the WAF signature table (pure logic, no network)."""
-from waftest.fingerprint import SIGNATURES, _match
+from waftest.fingerprint import PLATFORM_SIGNATURES, SIGNATURES, _match
 
 
 def test_cloudflare_matches_on_server_and_cookie():
@@ -37,6 +37,23 @@ def test_no_false_match_on_unrelated_headers():
 
 def test_every_signature_entry_has_at_least_one_signal():
     for name, signals in SIGNATURES.items():
+        assert signals, name
+        for key in signals:
+            assert key in ("header", "server", "cookie", "body"), (name, key)
+
+
+def test_vercel_platform_matches_on_header():
+    hits = _match(PLATFORM_SIGNATURES["Vercel"], headers={"x-vercel-id": "iad1::abc"}, body="")
+    assert hits
+
+
+def test_kong_platform_matches_on_header():
+    hits = _match(PLATFORM_SIGNATURES["Kong API Gateway"], headers={"x-kong-upstream-latency": "3"}, body="")
+    assert hits
+
+
+def test_every_platform_signature_entry_has_at_least_one_signal():
+    for name, signals in PLATFORM_SIGNATURES.items():
         assert signals, name
         for key in signals:
             assert key in ("header", "server", "cookie", "body"), (name, key)

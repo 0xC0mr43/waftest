@@ -66,6 +66,110 @@ def test_build_request_query_hpp_splits_payload_across_duplicate_params():
     assert "".join(pairs) == "<script>alert(1)</script>"
 
 
+def test_build_request_multipart_charset_uses_exotic_charset_per_part():
+    req = build_request("GET", "http://t/upload", "<script>x</script>", "multipart_charset", "file")
+    assert req["method"] == "POST"
+    body = req["content"].decode("utf-8")
+    assert "charset=utf-7" in body
+    assert "<script>x</script>" in body
+    assert req["headers"]["Content-Type"].startswith("multipart/form-data; boundary=")
+
+
+def test_build_request_body_gzip_decompresses_to_json_with_payload():
+    import gzip as _gzip
+    import json as _json
+    req = build_request("GET", "http://t/api", "' OR 1=1--", "body_gzip", "q")
+    assert req["method"] == "POST"
+    assert req["headers"]["Content-Encoding"] == "gzip"
+    decompressed = _gzip.decompress(req["content"])
+    assert _json.loads(decompressed) == {"q": "' OR 1=1--"}
+
+
+def test_build_request_x_original_url_keeps_path_benign_payload_in_header():
+    req = build_request("GET", "http://t/", "/admin/delete-all", "header_x_original_url", "q")
+    assert req["url"] == "http://t/"
+    assert req["headers"]["X-Original-URL"] == "/admin/delete-all"
+
+
+def test_build_request_x_rewrite_url_keeps_path_benign_payload_in_header():
+    req = build_request("GET", "http://t/", "/admin/delete-all", "header_x_rewrite_url", "q")
+    assert req["url"] == "http://t/"
+    assert req["headers"]["X-Rewrite-URL"] == "/admin/delete-all"
+
+
+def test_build_request_x_forwarded_host_carries_payload():
+    req = build_request("GET", "http://t/", "evil.internal", "header_x_forwarded_host", "q")
+    assert req["url"] == "http://t/"
+    assert req["headers"]["X-Forwarded-Host"] == "evil.internal"
+
+
+def test_build_request_body_gzip_mismatch_claims_gzip_but_body_is_plain():
+    import gzip as _gzip
+    import json as _json
+    req = build_request("GET", "http://t/api", "' OR 1=1--", "body_gzip_mismatch", "q")
+    assert req["method"] == "POST"
+    assert req["headers"]["Content-Encoding"] == "gzip"
+    assert _json.loads(req["content"]) == {"q": "' OR 1=1--"}
+    import pytest as _pytest
+    with _pytest.raises(Exception):
+        _gzip.decompress(req["content"])
+
+
+def test_build_request_header_method_override_is_literal_get_with_body():
+    import json as _json
+    req = build_request("POST", "http://t/api", "<script>x</script>", "header_method_override", "q")
+    assert req["method"] == "GET"
+    assert req["headers"]["X-HTTP-Method-Override"] == "POST"
+    assert req["headers"]["X-Method-Override"] == "POST"
+    assert _json.loads(req["content"]) == {"q": "<script>x</script>"}
+
+
+def test_build_request_header_dup_content_type_sends_literal_duplicate_header():
+    req = build_request("GET", "http://t/api", "' OR 1=1--", "header_dup_content_type", "q")
+    assert req["method"] == "POST"
+    ct_values = [v for k, v in req["headers"] if k == "Content-Type"]
+    assert ct_values == ["text/plain", "application/json"]
+
+
+def test_build_request_content_type_variant_uses_nonstandard_subtype():
+    import json as _json
+    req = build_request("GET", "http://t/api", "' OR 1=1--", "content_type_variant", "q")
+    assert req["method"] == "POST"
+    assert req["headers"]["Content-Type"] == "application/x-a-json"
+    assert _json.loads(req["content"]) == {"q": "' OR 1=1--"}
+
+
+def test_build_request_multipart_boundary_rfc2231_declares_extended_param():
+    req = build_request("GET", "http://t/upload", "<script>x</script>", "multipart_boundary_rfc2231", "file")
+    assert req["method"] == "POST"
+    assert "boundary*=us-ascii''waftestRFC2231Boundary" in req["headers"]["Content-Type"]
+    assert b"<script>x</script>" in req["content"]
+    assert b"waftestRFC2231Boundary" in req["content"]
+
+
+def test_build_request_body_quoted_printable_encodes_body():
+    import json as _json
+    import quopri as _quopri
+    req = build_request("GET", "http://t/api", "1=1 OR a=a", "body_quoted_printable", "q")
+    assert req["method"] == "POST"
+    assert req["headers"]["Content-Transfer-Encoding"] == "quoted-printable"
+    decoded = _quopri.decodestring(req["content"])
+    assert _json.loads(decoded) == {"q": "1=1 OR a=a"}
+    # quoted-printable escapes '=' itself (to "=3D"), so the raw wire bytes
+    # don't contain a literal "1=1" for a byte-scanning WAF to match.
+    assert b"1=1" not in req["content"]
+    assert b"=3D" in req["content"]
+
+
+def test_build_request_body_charset_utf7_urlencoded_shift_encodes_angle_brackets():
+    req = build_request("GET", "http://t/api", "<script>alert(1)</script>", "body_charset_utf7_urlencoded", "q")
+    assert req["method"] == "POST"
+    assert req["headers"]["Content-Type"] == "application/x-www-form-urlencoded; charset=utf-7"
+    body = req["content"].decode("ascii")
+    assert "<script>" not in body
+    assert "+ADw-script+AD4-" in body
+
+
 def test_build_request_json_dupkey_has_literal_duplicate_key_on_the_wire():
     req = build_request("GET", "http://t/api", 'x" OR "1"="1', "json_dupkey", "q")
     assert req["method"] == "POST"

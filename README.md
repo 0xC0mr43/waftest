@@ -146,9 +146,16 @@ waftest bypass --target http://127.0.0.1:8080/search --authorize --limit 10
   case/whitespace tricks, JSON `$`-operator escaping, **GraphQL-specific
   evasion** (whitespace variation, alias wrapping, introspection-keyword
   character insertion, nested-argument relocation), …
-- **Injection points (14):** query, body_form, body_json, header, useragent,
+- **Injection points (16):** query, body_form, body_json, header, useragent,
   cookie, path, **json_nested, json_array, json_key, xml_body, soap_body,
-  graphql, multipart** (the last seven are API-shaped; use `--api`).
+  graphql, multipart, json_dupkey** (API-shaped; use `--api`), plus
+  **`query_hpp`** — two research-grounded parser-discrepancy techniques:
+  `query_hpp` splits the payload across duplicate query parameters (HTTP
+  Parameter Pollution — different backends reassemble duplicates
+  differently); `json_dupkey` sends a JSON body with the same key twice (a
+  decoy value, then the payload — WAF and backend JSON parsers don't always
+  agree on which occurrence wins). See
+  [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §9.1–9.2.
 
 ## Key options (`bypass`)
 
@@ -337,17 +344,54 @@ waftest legit --file my_real_requests.yaml --target https://staging.yourapp.com 
     --html legit.html --json legit.json --fail-on-block   # CI gate
 ```
 
-Input is a simple YAML/JSON list of `{name, method, url, headers, json/data/content/files}`
-— see `examples/legit_requests.example.yaml` — **or point `--file` straight at
-a Postman Collection v2 export** (auto-detected; folders are flattened, `raw`
-JSON bodies and `urlencoded`/`formdata` bodies are converted automatically).
-Building the file from your own real traffic (export your Postman collection,
-your e2e-test fixtures, or a HAR-to-Postman conversion) is what makes this
-check trustworthy for *your* environment specifically, not a generic guess.
+`--file` accepts **any of these, auto-detected** — use whatever you already have:
+
+| Format | How |
+|---|---|
+| Plain YAML/JSON | A list of `{name, method, url, headers, json/data/content/files}` — see `examples/legit_requests.example.yaml` |
+| Postman Collection v2 export | Auto-detected; folders flattened, `raw` JSON and `urlencoded`/`formdata` bodies converted automatically |
+| **OpenAPI 3.x / Swagger 2.0 spec** (JSON or YAML) | Auto-detected by the `openapi`/`swagger` key. One concrete request per operation — path params substituted, required query params included, a type-driven dummy JSON body built from the schema, placeholder auth headers synthesized from any declared security scheme |
+| **`.xlsx` API inventory spreadsheet** | Flexible column names (`name`, `method`, `url`, `headers`, `body`/`json`, `description`) — only `url` is required |
+
+Building the file from your own real traffic (a Postman export, your
+existing OpenAPI docs, an Excel API inventory, your e2e-test fixtures, or a
+HAR-to-Postman conversion) is what makes this check trustworthy for *your*
+environment specifically, not a generic guess.
 
 `scan` can run this as an optional 5th phase: add `--legit-file my_real_requests.yaml`
-to fold the real-traffic check into the single combined report, and
-`--fail-on-block` to gate CI on it alongside `--fail-on-bypass`.
+(any format above) to fold the real-traffic check into the single combined
+report, and `--fail-on-block` to gate CI on it alongside `--fail-on-bypass`.
+
+### Testing multiple URLs/credential sets at once (`scan --targets-file`)
+
+Point `scan` at several deployments — staging vs. prod, different tenants,
+different API keys, different auth types — in one run instead of repeating
+the whole command by hand:
+
+```bash
+waftest scan --targets-file targets.yaml --category xss,sqli --authorize
+```
+
+```yaml
+# targets.yaml
+- name: staging
+  target: https://staging.example.com
+  auth: {type: bearer, token: "eyJ..."}
+- name: prod-tenant-a
+  target: https://api.example.com
+  auth: {type: apikey, header: X-API-Key, value: "..."}
+  headers: {X-Tenant: tenant-a}
+- name: prod-tenant-b
+  target: https://api.example.com
+  auth: {type: basic, username: svc, password: "..."}
+```
+
+Supported `auth.type`: `bearer`, `basic`, `apikey` (header name via
+`header`, default `X-API-Key`), `cookie`. Runs the full pipeline once per
+target, prints one ranked comparison table (weakest grade first), and
+writes one combined JSON report plus one HTML report per target. Keep
+`targets.yaml` out of version control — it's the only place real
+credentials live, and waftest never writes them anywhere else.
 
 ### False positives and false negatives — how waftest measures each
 
@@ -414,6 +458,14 @@ names like "passed"/"blocked".
 - [x] **False-positive classification accuracy**: `legit` now splits
       blocks into *confirmed* (evidence-backed) vs. *ambiguous*
       (status-only, commonly an unrelated app/method error) — §7.
+- [x] **OpenAPI 3.x/Swagger 2.0 and `.xlsx` API-inventory import for `legit`**
+      (and `scan --legit-file`): no hand-written request file needed if you
+      already have API docs — see §9.3 of the research doc.
+- [x] **Multi-target/credential-set scanning**: `scan --targets-file` runs
+      the full pipeline against several URLs/auth combos and writes one
+      ranked comparison report — see §9.4.
+- [x] **HTTP Parameter Pollution (`query_hpp`) and JSON parser-discrepancy
+      (`json_dupkey`) injection points** — §9.1–9.2.
 - [ ] Origin-IP-exposure check (`waftest origin-check`, passive-OSINT-only,
       its own consent gate) — researched, design sketched, not yet built
       (§6.2 — deliberately deferred: different trust model than the rest of
@@ -422,9 +474,10 @@ names like "passed"/"blocked".
       see §3.2 of the research doc).
 - [ ] Latency/timing-based DoS-amplification signal (GraphQL complexity, §3.3).
 - [ ] SARIF output for code-scanning dashboards.
-- [ ] OpenAPI-spec driven request templates (auto-build `legit` files from a spec).
 - [ ] Raw-request / multipart / XML body placeholders.
-- [ ] HAR file import for `legit` (alongside Postman).
+- [ ] HAR file import for `legit` (alongside Postman, OpenAPI, and Excel).
+- [ ] HTTP/2-native desync (H2.CL/H2.TE) — requires an HTTP/2 frame-level
+      client; researched but deliberately deferred — see §9.6.
 
 ## License
 

@@ -344,7 +344,183 @@ live, not just in unit tests (which also cover it: `test_classify.py`'s
 
 ---
 
-## 8. Sources consulted
+## 9. Real-world-scale workflow + two new parser-discrepancy bypasses — 2026-12-28 (second pass)
+
+The user asked for three concrete things: (1) ingest an existing API
+inventory — Swagger/OpenAPI, or a plain Excel sheet — instead of hand-
+writing request files; (2) test multiple URLs/credential sets in one run;
+(3) more advanced, research-grounded bypass techniques and a clearer
+post-implementation testing methodology. All three are now implemented.
+
+### 9.1 HTTP Parameter Pollution (HPP) — new `query_hpp` injection point
+
+**Research:** 2026 reporting on an ASP.NET-style XSS bypass found that
+splitting a payload across **repeated query parameters** defeated managed
+WAF rulesets at rising rates as the split got more aggressive — from ~17.6%
+for a naive split up to ~70.6% for the most aggressive variant — against
+AWS WAF's Managed ruleset, Cyber Security Cloud, and F5; Google Cloud Armor
+resisted in that test, Azure WAF fell to a related escaped-backslash
+variant. The mechanism: different backend stacks reassemble duplicate
+parameters differently (ASP.NET comma-joins them; Node/Express, PHP and
+others produce an array), so a WAF that inspects each occurrence in
+isolation never sees the complete, reassembled payload that the backend
+actually processes. [cybersecuritynews.com coverage](https://cybersecuritynews.com/wafs-protection-bypassed/)
+
+**What shipped:** a new `query_hpp` injection point (`http_engine.py`)
+splits the mutated payload at its midpoint and sends it as two occurrences
+of the same query parameter (`?q=<first-half>&q=<second-half>`). Available
+everywhere `--points` is accepted, e.g. `waftest bypass --points query_hpp`.
+
+### 9.2 JSON parser-discrepancy bypass — new `json_dupkey` injection point
+
+**Research:** WAFFLED (arXiv:2503.10846, updated March 2026) fuzzed JSON
+body formatting and nested structures across AWS, Azure, Google Cloud
+Armor, Cloudflare, and ModSecurity, confirming **1,207 bypasses** rooted in
+JSON-parsing discrepancies between the WAF and the backend (the authors
+reported all of them to the affected vendors, who have since mitigated most
+— so expect this specific technique's live hit rate to be lower today than
+in the paper, which is exactly why it's worth re-testing your own stack
+rather than trusting the paper's numbers). One concrete, well-documented
+discrepancy class: **duplicate JSON keys** — most JSON parsers pick either
+the first or the last occurrence of a repeated key, and WAF vs. backend
+don't always agree on which. [arXiv:2503.10846](https://arxiv.org/pdf/2503.10846)
+
+**What shipped:** a new `json_dupkey` injection point sends a raw (not
+``httpx``-serialized, since Python dicts can't hold duplicate keys) JSON
+body with the target parameter appearing **twice** — an innocuous decoy
+value first, the real payload second: `{"q": "ok", "q": "<payload>"}`. If
+the WAF parses first-wins, it validates the decoy and lets the request
+through while the backend (if it parses last-wins) receives the payload.
+
+### 9.3 Bulk, spec-driven request generation — OpenAPI/Swagger and Excel import
+
+Previously, `legit` needed a hand-written YAML/JSON file or a Postman
+export. Two new loaders remove that requirement entirely for teams who
+already have their API documented elsewhere:
+
+- **`waftest/openapi_loader.py`** — point `legit --file` straight at an
+  OpenAPI 3.x or Swagger 2.0 spec (JSON or YAML; auto-detected by the
+  `openapi`/`swagger` key). For every operation, it builds one concrete,
+  schema-valid request: path parameters substituted with example/type-
+  driven dummy values, required query parameters included, a type-driven
+  dummy JSON body built recursively from the request-body schema (honoring
+  `example`/`default`/`enum` where the spec provides them), and placeholder
+  auth headers (`Authorization: Bearer REPLACE_ME_TOKEN`, etc.) synthesized
+  from any declared `securitySchemes` — so an unauthenticated 401 never
+  masquerades as a WAF block (see §7). This is deliberately narrower than
+  schema *fuzzing* tools like Schemathesis: it answers "does the WAF block
+  my documented, legitimate surface?", not "find a malformed-input bug" —
+  that's what the attack corpus + mutation engine already do, far more
+  thoroughly than naive schema fuzzing would.
+- **`waftest/excel_loader.py`** — point `legit --file` at an `.xlsx` API
+  inventory. Recognizes flexible, case/punctuation-insensitive column
+  names (`name`, `method`, `url`, `headers`, `body`/`json`, `description`);
+  only `url` is required. Headers cells accept either `K: V; K2: V2` or a
+  JSON object string; body cells are parsed as JSON when they look like it,
+  else sent as a raw body.
+
+Both are auto-detected by file extension/content in
+`legit.load_legit_requests` — no new flag needed, and both work identically
+through `scan --legit-file` too.
+
+### 9.4 Multiple targets and credential sets in one run — `scan --targets-file`
+
+**Research:** vendor scanning-architecture docs (Cloudflare's vulnerability
+scanner, Tenable, Black Duck) converge on the same pattern for testing many
+targets/identities: credentials live in one place, are merged per-target
+(never shared across targets), and some checks (e.g. BOLA) explicitly need
+*multiple* credential sets against the *same* target to compare behavior
+between identities.
+
+**What shipped:** `waftest/targets.py` defines a `TargetSpec` and
+`load_targets()` reading a YAML/JSON file of `{name, target, auth, headers,
+legit_file}` entries — supporting `bearer`, `basic`, `apikey`, and `cookie`
+auth types, converted to concrete headers at load time. `scan --targets-file
+targets.yaml` runs the full fingerprint → calibrate → score → bypass →
+(optional) legit pipeline once per target, then prints a single ranked
+comparison table (worst grade first) and writes one combined JSON report
+(`write_multi_scan_json`) plus one HTML report per target. A single shared
+`_run_scan_once()` helper guarantees the multi-target path and the original
+single-`--target` path behave identically per target — same logic, not a
+parallel reimplementation.
+
+```bash
+waftest scan --targets-file targets.yaml --category xss,sqli --authorize
+```
+
+```yaml
+# targets.yaml
+- name: staging
+  target: https://staging.example.com
+  auth: {type: bearer, token: "eyJ..."}
+- name: prod-tenant-a
+  target: https://api.example.com
+  auth: {type: apikey, header: X-API-Key, value: "..."}
+```
+
+### 9.5 Advanced post-WAF-implementation methodology
+
+Beyond the individual commands, vendor guidance converges on a *process*,
+not just a tool run. The concrete, citable practices — and how to execute
+each one with waftest:
+
+1. **Count-mode staged rollout, not a single pass/fail run.** AWS's own
+   WAF implementation guide: switch new rules to count-only mode first,
+   monitor matches without blocking, then promote to block once the match
+   pattern looks right — because some false positives only appear in
+   production due to QA coverage gaps. → run `waftest legit` against
+   staging in `--fail-on-block` CI gating mode *before* promoting a rule to
+   block mode in production. [AWS — Testing and tuning](https://docs.aws.amazon.com/whitepapers/latest/guidelines-for-implementing-aws-waf/testing-and-tuning.html)
+2. **Continuous regression, not a one-time test.** Fastly's WAF test
+   harness write-up: rules and the toolchain both change over time, so
+   testing has to run continuously, not just at go-live. → wire `waftest
+   scan --fail-on-bypass --fail-on-block` into CI on every WAF-rule-change
+   PR, not just at initial deployment. [Fastly — Building a WAF test harness](https://www.fastly.com/blog/building-waf-test-harness)
+3. **Exclusions as versioned code.** Check Point's guidance: define WAF
+   rule exclusions via CLI/IaC rather than a dashboard click, so tuning
+   survives a ruleset upgrade instead of being silently reverted. → commit
+   `legit_requests.yaml`/`targets.yaml` alongside the WAF's own IaC, so a
+   false positive and its fix travel together in the same PR.
+4. **Multi-identity testing for authorization bypasses (BOLA/IDOR), not
+   just payload testing.** Cloudflare's API scanner requires two credential
+   sets for its BOLA check — a WAF test that only ever uses one identity
+   can't see an authorization bug at all. → use `scan --targets-file` with
+   two entries that share the same `target` but different `auth` (e.g. two
+   tenant tokens) to compare responses between identities at the same
+   endpoint.
+5. **Treat a post-deployment check as compliance evidence, not just an
+   engineering artifact.** Microsoft's Azure WAF guidance notes
+   post-deployment checks serve as evidence toward standards like PCI-DSS.
+   → the `--json`/`--html` reports from every waftest command are
+   dated, versioned (tool version in `meta.version`) evidence artifacts —
+   keep them, don't just read the console output and discard it.
+
+### 9.6 Explicitly deferred from this pass (researched, not implemented)
+
+- **HTTP/2-native desync (H2.CL/H2.TE/CRLF-in-HTTP/2).** `waftest desync`
+  (§3.1) is HTTP/1.1-only (raw sockets). True HTTP/2 desync requires an
+  HTTP/2 frame-level client to construct the ambiguous requests (Kettle's
+  Netflix/CVE-2021-21295 and AWS ALB findings are front-end-downgrades-to-
+  HTTP/1.1 at the back-end) — meaningfully more engineering than the
+  timing-only HTTP/1.1 probe, and no 2026 follow-up research was found
+  beyond Kettle's Black Hat USA 2025 "HTTP/1 Must Die" paper (which is
+  about HTTP/1.1, not a new HTTP/2 primitive). Flagged for a future pass if
+  the user has an HTTP/2-terminating target specifically in scope.
+- **Iterative, oracle-guided adversarial attacks against a known WAF engine
+  (ModSec-AdvLearn-style).** The 2025–2026 ML-evasion literature (WAFBOOSTER,
+  ModSec-AdvLearn, an XGBoost-based multiclass classifier citing up to 79%
+  evasion rates against AWS/Azure/Cloudflare/ModSecurity in mutated-payload
+  testing) is adversarial-ML research against a *known, white-box* WAF
+  engine (ModSecurity+CRS) using its own anomaly score as a training
+  oracle. This doesn't transfer to a black-box production WAF without that
+  oracle — the existing `chain_stats.py` guided-learning mechanism (§3,
+  inspired by the same WAF-A-MoLE lineage) is the honest black-box
+  analogue already implemented. A genuine ModSec-AdvLearn-style mode
+  remains scoped as the opt-in `--target-modsecurity` roadmap item.
+
+---
+
+## 10. Sources consulted
 
 - OWASP CRS — [False Positives and Tuning](https://coreruleset.org/docs/concepts/false_positives_tuning), [Paranoia Levels](https://coreruleset.org/docs/concepts/paranoia_levels)
 - Demetrio, Valenza, Costa, Lagorio — *WAF-A-MoLE: Evading Web Application Firewalls through Adversarial Machine Learning* (SAC 2020) — [arXiv:2001.01952](https://arxiv.org/pdf/2001.01952); tool: [github.com/AvalZ/waf-a-mole](https://github.com/AvalZ/waf-a-mole)
@@ -359,6 +535,13 @@ live, not just in unit tests (which also cover it: `test_classify.py`'s
 - Cloudflare Changelog — [WAF max payload size change](https://developers.cloudflare.com/changelog/2025-12-05-waf-max-payload-size-change/); Black Hills InfoSec — [Bypassing WAFs Using Oversized Requests](https://www.blackhillsinfosec.com/?p=35915); Quarkslab — [In WAF We Should Not Trust](https://blog.quarkslab.com/in-waf-we-should-not-trust.html)
 - Check Point — [WAF Security Test Results 2026](https://blog.checkpoint.com/securing-the-cloud/waf-security-test-results-2026-why-prevention-first-matters-more-than-ever/) (vendor-run benchmark; read as such)
 - APNIC — [Bypassing CDN WAFs with alternate domain routing](https://blog.apnic.net/2022/05/19/bypassing-cdn-wafs-with-alternate-domain-routing/); Wordfence — [The Cloud WAF Bypass Problem](https://www.wordfence.com/?p=15654); Intigriti — [Identifying the server's origin IP](https://www.intigriti.com/researchers/blog/hacking-tools/identifying-servers-origin-ip)
+- cybersecuritynews.com — [WAFs' protection bypassed](https://cybersecuritynews.com/wafs-protection-bypassed/) (HTTP Parameter Pollution XSS bypass, 2026)
+- WAFFLED — *Exploiting Parsing Discrepancies to Bypass Web Application Firewalls* — [arXiv:2503.10846](https://arxiv.org/pdf/2503.10846) (updated March 2026)
+- Kettle/PortSwigger — [HTTP/2: The Sequel is Always Worse](https://portswigger.net/research/http2); Black Hat USA 2025 — [HTTP/1 Must Die: The Desync Endgame](https://i.blackhat.com/BH-USA-25/Presentations/US-25-Kettle-HTTP1-Must-Die-The-Desync-Endgame-wp.pdf)
+- WAFBOOSTER — [arXiv:2501.14008](https://arxiv.org/pdf/2501.14008); ModSec-AdvLearn — [arXiv:2308.04964](https://arxiv.org/html/2308.04964v3), code: [github.com/pralab/modsec-advlearn](https://github.com/pralab/modsec-advlearn); WAMM classifier — [arXiv:2512.23610](https://www.arxiv.org/pdf/2512.23610v1)
+- StackHawk — [OpenAPI Security Testing Foundation](https://www.stackhawk.com/blog/openapi-security-testing/); Red Hat — [RapiDAST](https://www.redhat.com/en/blog/automated-dynamic-application-security-testing-enhancing-development-security-rapidast); Wallarm — [Testing with OpenAPI specifications](https://lab.wallarm.com/testing-with-openapi-specifications/)
+- AWS — [Guidelines for Implementing AWS WAF — Testing and tuning](https://docs.aws.amazon.com/whitepapers/latest/guidelines-for-implementing-aws-waf/testing-and-tuning.html); Fastly — [Building a WAF test harness](https://www.fastly.com/blog/building-waf-test-harness); Check Point — [WAF Implementation Best Practices](https://www.checkpoint.com/cyber-hub/cloud-security/what-is-web-application-firewall/web-application-firewalls-implementation/); Microsoft — [Azure WAF post-deployment check best practices](https://techcommunity.microsoft.com/blog/azurenetworksecurityblog/azure-waf-post-deployment-check---best-practices/3932724)
+- Cloudflare — [Vulnerability Scanner credential sets](https://developers.cloudflare.com/api-shield/security/vulnerability-scanner); Tenable — [CyberArk Dynamic Scanning](https://docs.tenable.com/integrations/CyberArk/vulnerability-management/Content/dynamic-scannng-intro.htm)
 
 All claims above are attributed to a specific source; where a source was a
 vendor blog rather than peer-reviewed research (noted inline in each

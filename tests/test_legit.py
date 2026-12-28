@@ -50,6 +50,31 @@ def test_load_legit_requests_json(tmp_path):
     assert reqs[0].method == "GET"
 
 
+def test_load_legit_requests_autodetects_openapi_spec(tmp_path):
+    f = tmp_path / "openapi.json"
+    f.write_text(_json.dumps({
+        "openapi": "3.0.0",
+        "servers": [{"url": "https://api.example.com"}],
+        "paths": {"/ping": {"get": {"operationId": "ping"}}},
+    }), encoding="utf-8")
+    reqs = load_legit_requests(str(f))
+    assert len(reqs) == 1
+    assert reqs[0].url == "https://api.example.com/ping"
+
+
+def test_load_legit_requests_autodetects_xlsx(tmp_path):
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Name", "Method", "URL"])
+    ws.append(["ping", "GET", "https://api.example.com/ping"])
+    f = tmp_path / "inventory.xlsx"
+    wb.save(f)
+    reqs = load_legit_requests(str(f))
+    assert len(reqs) == 1
+    assert reqs[0].url == "https://api.example.com/ping"
+
+
 def test_is_postman_collection_detection():
     assert _is_postman_collection({"info": {}, "item": []})
     assert not _is_postman_collection({"requests": []})

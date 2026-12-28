@@ -31,11 +31,14 @@ INJECTION_POINTS = [
     "soap_body",   # SOAP envelope (text/xml) with PAYLOAD in an element
     "graphql",     # GraphQL POST, PAYLOAD inside a query argument
     "multipart",   # multipart/form-data field value
+    # --- Parser-discrepancy injection points (2026 research) ---
+    "query_hpp",   # HTTP Parameter Pollution: PAYLOAD split across 2 occurrences of `param`
+    "json_dupkey", # JSON body with a duplicate key: decoy value, then PAYLOAD
 ]
 
 # Injection points that represent API traffic (used by --api convenience flag).
 API_POINTS = ["body_json", "json_nested", "json_array", "json_key",
-              "xml_body", "soap_body", "graphql", "multipart"]
+              "xml_body", "soap_body", "graphql", "multipart", "json_dupkey"]
 
 
 @dataclass
@@ -121,6 +124,32 @@ def build_request(
         # files= makes httpx send multipart/form-data
         return {"method": method, "url": url, "headers": headers,
                 "files": {param: (None, payload)}}
+    elif point == "query_hpp":
+        # HTTP Parameter Pollution: split the payload across TWO occurrences
+        # of the same query parameter. A front-end WAF that inspects each
+        # occurrence in isolation never sees the complete payload, while
+        # ASP.NET (comma-joins), Node/Express & PHP (arrays), and others
+        # reassemble duplicate params very differently server-side. 2026
+        # research measured bypass rates climbing from ~18% to ~71% as HPP
+        # splitting got more aggressive against managed rulesets (AWS, F5,
+        # Cyber Security Cloud) — see docs/RESEARCH_AND_ROADMAP.md §9.1.
+        mid = max(1, len(payload) // 2)
+        half1, half2 = payload[:mid], payload[mid:]
+        q = parts.query
+        inject = urlencode([(param, half1), (param, half2)])
+        new_q = f"{q}&{inject}" if q else inject
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, new_q, parts.fragment))
+    elif point == "json_dupkey":
+        # JSON parser-discrepancy bypass (WAFFLED, arXiv:2503.10846): a JSON
+        # body with the SAME key twice — a harmless decoy value first, the
+        # real payload second. A WAF's JSON parser and the backend's parser
+        # often disagree about which occurrence wins (first-wins vs.
+        # last-wins), so the WAF may validate the decoy while the backend
+        # actually receives the payload.
+        method = "POST" if method == "GET" else method
+        esc = payload.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        content = ('{"%s": "ok", "%s": "%s"}' % (param, param, esc)).encode("utf-8")
+        headers.setdefault("Content-Type", "application/json")
     else:
         raise ValueError(f"unknown injection point: {point!r}")
 

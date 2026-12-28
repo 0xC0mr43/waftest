@@ -362,14 +362,9 @@ def write_score_json(run: ScoreRun, path: str, meta: dict) -> None:
         json.dump(data, fh, indent=2)
 
 
-def write_scan_json(path: str, meta: dict, *, fingerprint=None, calibration=None,
-                    score=None, bypass: BypassRun = None, legit: LegitRun = None) -> None:
-    data = {
-        "tool": "waftest",
-        "report": "scan",
-        "generated": datetime.utcnow().isoformat() + "Z",
-        "meta": meta,
-    }
+def _scan_result_to_dict(meta: dict, *, fingerprint=None, calibration=None,
+                         score=None, bypass: BypassRun = None, legit: LegitRun = None) -> dict:
+    data: Dict[str, object] = {"meta": meta}
     if fingerprint is not None:
         data["fingerprint"] = {
             "detected": fingerprint.detected,
@@ -387,6 +382,8 @@ def write_scan_json(path: str, meta: dict, *, fingerprint=None, calibration=None
     if bypass is not None:
         data["bypass"] = {
             "total_requests": bypass.total_requests,
+            "false_negative_count": bypass.false_negative_count,
+            "false_negative_rate": bypass.false_negative_rate,
             "summary": {
                 cat: {
                     "trials": r.trials,
@@ -405,6 +402,42 @@ def write_scan_json(path: str, meta: dict, *, fingerprint=None, calibration=None
         }
     if legit is not None:
         data["legit"] = legit_to_dict(legit)
+    return data
+
+
+def write_scan_json(path: str, meta: dict, *, fingerprint=None, calibration=None,
+                    score=None, bypass: BypassRun = None, legit: LegitRun = None) -> None:
+    data = {
+        "tool": "waftest",
+        "report": "scan",
+        "generated": datetime.utcnow().isoformat() + "Z",
+        **_scan_result_to_dict(meta, fingerprint=fingerprint, calibration=calibration,
+                               score=score, bypass=bypass, legit=legit),
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+
+
+def write_multi_scan_json(path: str, results) -> None:
+    """results: a list of (TargetSpec, {'fp':..., 'cal':..., 'score_run':...,
+    'bypass_run':..., 'legit_run':...}) pairs, as produced by `scan
+    --targets-file`. Writes one combined report keyed by target name."""
+    targets_out = {}
+    for spec, res in results:
+        meta = {"target": spec.target, "headers": spec.headers}
+        targets_out[spec.name] = {
+            "target": spec.target,
+            **_scan_result_to_dict(meta, fingerprint=res["fp"], calibration=res["cal"],
+                                   score=res["score_run"], bypass=res["bypass_run"],
+                                   legit=res["legit_run"]),
+        }
+    data = {
+        "tool": "waftest",
+        "report": "multi-scan",
+        "generated": datetime.utcnow().isoformat() + "Z",
+        "target_count": len(results),
+        "targets": targets_out,
+    }
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2)
 

@@ -56,6 +56,27 @@ def test_build_request_path():
     assert req["url"].endswith("/api/../etc")
 
 
+def test_build_request_query_hpp_splits_payload_across_duplicate_params():
+    req = build_request("GET", "http://t/api", "<script>alert(1)</script>", "query_hpp", "q")
+    # same param name appears twice, each half reassembling to the full payload
+    assert req["url"].count("q=") == 2
+    from urllib.parse import parse_qsl, urlsplit
+    pairs = [v for k, v in parse_qsl(urlsplit(req["url"]).query) if k == "q"]
+    assert len(pairs) == 2
+    assert "".join(pairs) == "<script>alert(1)</script>"
+
+
+def test_build_request_json_dupkey_has_literal_duplicate_key_on_the_wire():
+    req = build_request("GET", "http://t/api", 'x" OR "1"="1', "json_dupkey", "q")
+    assert req["method"] == "POST"
+    body = req["content"].decode("utf-8")
+    # json.loads would collapse a duplicate key, so assert on the raw wire bytes
+    assert body.count('"q"') == 2
+    assert '"ok"' in body
+    assert 'OR \\"1\\"=\\"1' in body
+    assert req["headers"]["Content-Type"] == "application/json"
+
+
 def test_block_confidence_high_on_learned_marker():
     sig = BlockSignature(block_regex="blocked by waf")
     resp = _resp(403, "Request blocked by WAF")

@@ -169,10 +169,15 @@ def _postman_to_requests(data: dict) -> List[LegitRequest]:
 
 
 def load_legit_requests(path: str) -> List[LegitRequest]:
-    """Load real request specs from a YAML/JSON file, or a Postman v2 export."""
+    """Load real request specs from a YAML/JSON file, a Postman v2 export,
+    an OpenAPI/Swagger spec, or an .xlsx API-inventory spreadsheet."""
+    _, ext = os.path.splitext(path)
+    if ext.lower() in (".xlsx", ".xlsm", ".xls"):
+        from .excel_loader import load_excel_requests
+        return load_excel_requests(path)
+
     with open(path, "r", encoding="utf-8") as fh:
         text = fh.read()
-    _, ext = os.path.splitext(path)
     if ext.lower() == ".json":
         data = json.loads(text)
     else:
@@ -180,6 +185,10 @@ def load_legit_requests(path: str) -> List[LegitRequest]:
 
     if _is_postman_collection(data):
         return _postman_to_requests(data)
+
+    from .openapi_loader import is_openapi_spec, load_openapi_requests
+    if is_openapi_spec(data):
+        return load_openapi_requests(data)
 
     items = data if isinstance(data, list) else (data or {}).get("requests", [])
     out: List[LegitRequest] = []

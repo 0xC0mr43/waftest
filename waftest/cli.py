@@ -15,6 +15,7 @@ Commands:
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from typing import Dict, List, Optional
 from urllib.parse import urlsplit
@@ -660,7 +661,7 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
 
 # ---------------------------------------------------------------------------
 @cli.command("scan", help="Full scan: fingerprint + calibrate + score + bypass in one report.")
-@click.option("--target", required=True)
+@click.option("--target", default=None, help="Required unless --targets-file is given.")
 @click.option("--method", default="GET")
 @click.option("--category", "categories", multiple=True, help="Repeatable; default all.")
 @click.option("--points", default="query,body_json")
@@ -681,10 +682,15 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
 @click.option("--no-calibrate", is_flag=True)
 @click.option("--no-wafw00f", is_flag=True)
 @click.option("--legit-file", "legit_file", default=None, type=click.Path(exists=True, dir_okay=False),
-              help="YAML/JSON file (or Postman export) of YOUR real requests; replayed verbatim as a 5th phase.")
+              help="YAML/JSON/.xlsx file (or Postman/OpenAPI export) of YOUR real requests; "
+                   "replayed verbatim as a 5th phase.")
 @click.option("--oversize", is_flag=True,
               help="Also test the cloud-WAF body-inspection size-limit bypass "
                    "(8/16/32/64/128 KiB, 1 MiB padding) in the bypass phase.")
+@click.option("--targets-file", default=None, type=click.Path(exists=True, dir_okay=False),
+              help="YAML/JSON file of MULTIPLE {target, auth/headers, legit_file} entries — "
+                   "runs the full scan against each and prints/writes one combined, ranked "
+                   "report instead of a single --target. See waftest/targets.py for the format.")
 @click.option("--json", "json_out", default=None)
 @click.option("--html", "html_out", default=None)
 @click.option("--authorize", is_flag=True)
@@ -692,15 +698,28 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
 @click.option("--fail-on-block", is_flag=True, help="Also exit non-zero if --legit-file found a false positive.")
 def scan_cmd(target, method, categories, points, api, bot, param, headers, depth, limit, max_chains,
              workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
-             no_calibrate, no_wafw00f, legit_file, oversize, json_out, html_out, authorize, fail_on_bypass,
-             fail_on_block):
-    from .bypass import run_bypass
-    from .legit import load_legit_requests, run_legit
-    from .score import run_score
+             no_calibrate, no_wafw00f, legit_file, oversize, targets_file, json_out, html_out,
+             authorize, fail_on_bypass, fail_on_block):
+    from .legit import load_legit_requests
     from . import report as report_mod
+    from .targets import TargetSpec, load_targets
 
-    _require_authorization(target, authorize)
     base_headers = _parse_headers(headers)
+    if targets_file:
+        target_specs = load_targets(targets_file)
+        for t in target_specs:
+            t.headers = {**base_headers, **t.headers}
+            t.legit_file = t.legit_file or legit_file
+    else:
+        if not target:
+            raise click.UsageError("Provide --target, or --targets-file for multiple targets.")
+        target_specs = [TargetSpec(name=target, target=target, headers=base_headers,
+                                   legit_file=legit_file)]
+
+    for t in target_specs:
+        _require_authorization(t.target, authorize)
+        authorize = True  # one ack covers every subsequent target in this run
+
     if bot:
         point_list = ["useragent"]
     elif api:
@@ -715,59 +734,51 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
             cats = [c for c in available_categories() if not is_benign_category(c) and c != "bot"]
     attack_cats = [c for c in cats if not is_benign_category(c)]
 
-    eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, 1)
+    multi = len(target_specs) > 1
+    results = []
+    for t in target_specs:
+        if multi:
+            console.rule(f"[bold]Target: {t.name}[/]")
+        res = _run_scan_once(
+            t, method, point_list, param, attack_cats, depth, max_chains, limit,
+            workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
+            no_calibrate, no_wafw00f, oversize, load_legit_requests,
+        )
+        results.append((t, res))
 
-    # 1. Fingerprint
-    console.rule("[bold]1/4 Fingerprint")
-    fp = asyncio.run(run_fingerprint(eng, target, method, point_list[0], param,
-                                     base_headers, not no_wafw00f))
-    console.print(f"WAF: [bold]{', '.join(fp.detected) or fp.wafw00f or 'none detected'}[/]")
+    if multi:
+        _print_multi_scan_summary(results)
+        if json_out:
+            report_mod.write_multi_scan_json(json_out, results)
+            console.print(f"[green]Combined JSON report:[/] {json_out}")
+        if html_out:
+            base, ext = os.path.splitext(html_out)
+            for t, res in results:
+                safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in t.name)
+                path = f"{base}.{safe}{ext or '.html'}"
+                meta = {"method": method, "headers": t.headers, "verify_tls": not insecure,
+                        "target": t.target, "depth": depth, "version": __version__}
+                report_mod.write_scan_html(path, meta, fingerprint=res["fp"], calibration=res["cal"],
+                                           score=res["score_run"], bypass=res["bypass_run"],
+                                           legit=res["legit_run"])
+            console.print(f"[green]HTML reports:[/] {base}.<target-name>{ext or '.html'}")
+        worst = min(results, key=lambda tr: tr[1]["score_run"].overall)
+        nfind_total = sum(len(r["bypass_run"].all_findings) for _, r in results)
+        nfp_total = sum(len(r["legit_run"].false_positives) if r["legit_run"] else 0 for _, r in results)
+        console.rule("[bold]Scan complete (all targets)")
+        console.print(f"Weakest target: [bold]{worst[0].name}[/] "
+                      f"(grade {worst[1]['score_run'].grade}) · "
+                      f"{nfind_total} total bypass finding(s)"
+                      + (f" · {nfp_total} total real-traffic false positive(s)" if nfp_total else ""))
+        if (fail_on_bypass and nfind_total) or (fail_on_block and nfp_total):
+            sys.exit(1)
+        return
 
-    # 2. Calibrate (and derive the signature used by score + bypass)
-    console.rule("[bold]2/4 Calibrate")
-    sig, cal = _resolve_signature(eng, target, method, point_list[0], param,
-                                  base_headers, block_status, block_regex, no_calibrate)
-
-    # 3. Score
-    console.rule("[bold]3/4 Efficacy score")
-    with console.status("[cyan]Scoring…[/]"):
-        score_run = asyncio.run(run_score(
-            eng, target, attack_cats, sig, method=method, points=point_list,
-            param=param, base_headers=base_headers, limit=limit, include_benign=True,
-        ))
-    _print_score(score_run)
-
-    # 4. Bypass discovery
-    console.rule("[bold]4/4 Bypass discovery")
-
-    def progress(category, result):
-        console.print(f"  [green]✓[/] {category:<10} "
-                      f"raw-missed=[red]{result.unmutated_passes}[/] "
-                      f"mutation-bypass=[red]{result.mutation_bypasses}[/] "
-                      f"protection=[bold]{result.protection_rate}%[/]")
-
-    with console.status("[cyan]Hunting bypasses…[/]"):
-        bypass_run = asyncio.run(run_bypass(
-            eng, target, attack_cats, sig, method=method, points=point_list,
-            param=param, base_headers=base_headers, depth=depth, max_chains=max_chains,
-            limit=limit, first_only=True, progress_cb=progress,
-            extra_transforms=OVERSIZE_TRANSFORMS if oversize else None,
-        ))
-    _print_summary(bypass_run)
-
-    # 5. Legitimate-traffic replay (optional but the authoritative FP check)
-    legit_run = None
-    if legit_file:
-        console.rule("[bold]5/5 Legitimate-traffic replay (your real requests)")
-        reqs = load_legit_requests(legit_file)
-        console.print(f"[bold]Loaded[/] {len(reqs)} real request(s) from {legit_file}")
-        with console.status("[cyan]Replaying real requests…[/]"):
-            legit_run = asyncio.run(run_legit(eng, reqs, sig, target=target,
-                                              base_headers=base_headers, source_file=legit_file))
-        _print_legit(legit_run)
-
-    meta = {"method": method, "headers": base_headers, "verify_tls": not insecure,
-            "target": target, "depth": depth, "version": __version__}
+    t, res = results[0]
+    fp, cal, score_run, bypass_run, legit_run = (
+        res["fp"], res["cal"], res["score_run"], res["bypass_run"], res["legit_run"])
+    meta = {"method": method, "headers": t.headers, "verify_tls": not insecure,
+            "target": t.target, "depth": depth, "version": __version__}
     if json_out:
         report_mod.write_scan_json(json_out, meta, fingerprint=fp, calibration=cal,
                                    score=score_run, bypass=bypass_run, legit=legit_run)
@@ -786,6 +797,80 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
                   + (f" · {nfp} real-traffic false positive(s)" if legit_run else ""))
     if (fail_on_bypass and nfind) or (fail_on_block and nfp):
         sys.exit(1)
+
+
+def _run_scan_once(t, method, point_list, param, attack_cats, depth, max_chains, limit,
+                   workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
+                   no_calibrate, no_wafw00f, oversize, load_legit_requests):
+    """Run the fingerprint -> calibrate -> score -> bypass -> (optional) legit
+    pipeline once, against one TargetSpec. Shared by single-target and
+    --targets-file scan runs so both paths behave identically per target."""
+    from .bypass import run_bypass
+    from .legit import run_legit
+    from .score import run_score
+
+    base_headers = t.headers
+    eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, 1)
+
+    console.rule("[bold]1/4 Fingerprint")
+    fp = asyncio.run(run_fingerprint(eng, t.target, method, point_list[0], param,
+                                     base_headers, not no_wafw00f))
+    console.print(f"WAF: [bold]{', '.join(fp.detected) or fp.wafw00f or 'none detected'}[/]")
+
+    console.rule("[bold]2/4 Calibrate")
+    sig, cal = _resolve_signature(eng, t.target, method, point_list[0], param,
+                                  base_headers, block_status, block_regex, no_calibrate)
+
+    console.rule("[bold]3/4 Efficacy score")
+    with console.status("[cyan]Scoring…[/]"):
+        score_run = asyncio.run(run_score(
+            eng, t.target, attack_cats, sig, method=method, points=point_list,
+            param=param, base_headers=base_headers, limit=limit, include_benign=True,
+        ))
+    _print_score(score_run)
+
+    console.rule("[bold]4/4 Bypass discovery")
+
+    def progress(category, result):
+        console.print(f"  [green]✓[/] {category:<10} "
+                      f"raw-missed=[red]{result.unmutated_passes}[/] "
+                      f"mutation-bypass=[red]{result.mutation_bypasses}[/] "
+                      f"protection=[bold]{result.protection_rate}%[/]")
+
+    with console.status("[cyan]Hunting bypasses…[/]"):
+        bypass_run = asyncio.run(run_bypass(
+            eng, t.target, attack_cats, sig, method=method, points=point_list,
+            param=param, base_headers=base_headers, depth=depth, max_chains=max_chains,
+            limit=limit, first_only=True, progress_cb=progress,
+            extra_transforms=OVERSIZE_TRANSFORMS if oversize else None,
+        ))
+    _print_summary(bypass_run)
+
+    legit_run = None
+    if t.legit_file:
+        console.rule("[bold]5/5 Legitimate-traffic replay (your real requests)")
+        reqs = load_legit_requests(t.legit_file)
+        console.print(f"[bold]Loaded[/] {len(reqs)} real request(s) from {t.legit_file}")
+        with console.status("[cyan]Replaying real requests…[/]"):
+            legit_run = asyncio.run(run_legit(eng, reqs, sig, target=t.target,
+                                              base_headers=base_headers, source_file=t.legit_file))
+        _print_legit(legit_run)
+
+    return {"fp": fp, "cal": cal, "score_run": score_run, "bypass_run": bypass_run, "legit_run": legit_run}
+
+
+def _print_multi_scan_summary(results) -> None:
+    t = Table(title="Multi-target scan comparison")
+    t.add_column("target"); t.add_column("WAF"); t.add_column("grade", justify="center")
+    t.add_column("false negatives", justify="right"); t.add_column("false positives", justify="right")
+    rows = sorted(results, key=lambda tr: tr[1]["score_run"].overall)
+    for spec, res in rows:
+        sr, br, lr = res["score_run"], res["bypass_run"], res["legit_run"]
+        waf = ", ".join(res["fp"].detected) or res["fp"].wafw00f or "unidentified"
+        fn = f"{sr.false_negative_count} ({sr.false_negative_rate}%)"
+        fp_n = str(len(lr.confirmed_false_positives)) if lr else "n/a"
+        t.add_row(spec.name, waf, sr.grade, fn, fp_n)
+    console.print(t)
 
 
 if __name__ == "__main__":

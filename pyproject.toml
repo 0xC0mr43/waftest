@@ -8,7 +8,8 @@ version = "0.2.0"
 description = "A powerful CLI for authorized WAF efficacy and bypass-discovery testing (QA/security)."
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "0xC0mr4d3" }]
 keywords = ["waf", "security", "qa", "testing", "bypass", "appsec", "api-security", "pentest"]
 dependencies = [
@@ -29,11 +30,12 @@ packages = [
     "waftest",
     "waftest.mutate",
     "waftest.report",
+    "waftest.corpus.payloads",
 ]
 
 [tool.setuptools.package-data]
-"waftest.corpus" = ["payloads/*.yaml"]
 "waftest" = ["corpus/payloads/*.yaml"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

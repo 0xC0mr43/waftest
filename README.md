@@ -35,13 +35,39 @@ copy-pasteable `curl` to reproduce it, so your team can fix the rule.
 
 ## Install
 
+Works the same on **Windows, macOS, and Linux** — pure Python, no OS-specific
+code paths, no compiled dependencies. Requires Python 3.9+.
+
+**From GitHub, isolated (recommended — works on any OS, no venv to manage):**
+
 ```bash
-pip install -e .          # from this directory
-# or just run without installing:
+pipx install git+https://github.com/<org>/waftest.git
+waftest --help
+```
+
+([pipx](https://pipx.pypa.io) installs the CLI into its own isolated
+environment and puts `waftest` on your PATH — `pip install pipx` first if you
+don't have it, or `python -m pip install --user pipx`.)
+
+**From a clone, for development (editable install):**
+
+```bash
+git clone https://github.com/<org>/waftest.git
+cd waftest
+pip install -e .
+```
+
+**Without installing at all** (any OS):
+
+```bash
 python -m waftest.cli --help
 ```
 
-Requires Python 3.9+. Dependencies: `httpx`, `click`, `rich`, `PyYAML`.
+Dependencies (installed automatically): `httpx`, `click`, `rich`, `PyYAML`.
+Windows users: run from Windows Terminal or PowerShell 7+ for correct Unicode
+rendering of the report tables — the CLI already forces UTF-8 output itself,
+but very old `cmd.exe` code pages may still show boxes/garbled characters for
+non-ASCII payload content (this is a terminal limitation, not a waftest bug).
 
 ## Quick start
 

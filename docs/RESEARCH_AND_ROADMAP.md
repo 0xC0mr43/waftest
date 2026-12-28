@@ -1,10 +1,13 @@
 # waftest — Research Findings & Innovation Roadmap
 
-**Prepared:** 2026-12-27 · **Author:** 0xC0mr4d3 (tooling) / research assist by Claude
+**Prepared:** 2026-12-27, updated 2026-12-28 · **Author:** 0xC0mr4d3 (tooling) /
+research assist by Claude
 **Scope:** Deep research into the state of the art in WAF bypass discovery and
 false-positive (legitimate-traffic) testing, a gap analysis against waftest's
 current engine, and a prioritized roadmap — what was implemented this pass,
-and what's next with a concrete design for each.
+and what's next with a concrete design for each. The 2026-12-28 update adds
+**cloud-WAF-specific** findings (Cloudflare, Google Cloud Armor, AWS WAF) and
+a false-positive **classification-accuracy** fix — see §6 and §7.
 
 ---
 
@@ -206,7 +209,142 @@ investment precisely because nothing in this space covers it either.
 
 ---
 
-## 5. Sources consulted
+## 6. Cloud-WAF-specific findings (Cloudflare, Google Cloud Armor, AWS WAF) — 2026-12-28
+
+The user asked directly: can this tool find real limitations in Cloudflare,
+Google Cloud Armor, or "any" cloud WAF? Research turned up one concrete,
+well-documented, **actively exploitable-class** limitation shared by all
+three major cloud WAFs, plus one architectural risk that's out of this
+tool's safe scope. Both are addressed below.
+
+### 6.1 Body-inspection size-limit bypass — IMPLEMENTED as `--oversize`
+
+**Finding:** every major cloud WAF inspects only a size-limited *prefix* of
+the request body, not the whole thing. Anything past that cutoff reaches the
+origin completely unexamined. This is not a hypothetical — it is documented
+by the vendors themselves and has independent bypass write-ups:
+
+| WAF | Documented inspection cutoff | Source |
+|---|---|---|
+| **AWS WAF** | Hard 8 KiB limit on ALB/AppSync (not configurable there); 16 KiB default, configurable up to 64 KiB, on CloudFront/API Gateway/Cognito/App Runner/Verified Access | [AWS WAF docs — oversize request components](https://docs.aws.amazon.com/waf/latest/developerguide/waf-oversize-request-components.html) |
+| **Google Cloud Armor** | 64 KiB default, configurable **down** to 8/16/32/48 KiB (never up) — many real deployments still run at 8 KiB | [Cloud Armor — request body content parsing](https://docs.cloud.google.com/armor/docs/content-parsing); independent bypass write-up: [Kloudle via PortSwigger Daily Swig](https://portswigger.net/daily-swig/google-waf-bypassed-via-oversized-post-requests), [0xcriminal's GCP 8 KB WAF bypass writeup](https://0xcriminal.gitbook.io/fdmyvkhtguuyb/waf-bypasses-in-aws-and-google-cloud-demo/google-cloud-waf/google-cloud-waf-8kb-size-bypass) |
+| **Cloudflare** | Historically 8 KiB (free) / 128 KiB (Enterprise); Cloudflare's own Dec 2025 changelog shows the limit itself has been a moving target, trending toward 1 MiB on paid/enterprise zones | [Cloudflare changelog — WAF max payload size change](https://developers.cloudflare.com/changelog/2025-12-05-waf-max-payload-size-change/); background: [Black Hills InfoSec — Bypassing WAFs Using Oversized Requests](https://www.blackhillsinfosec.com/?p=35915), [Quarkslab — In WAF We Should Not Trust](https://blog.quarkslab.com/in-waf-we-should-not-trust.html) |
+
+Check Point's 2026 WAF Comparison Project (vendor-run, treat with the
+appropriate grain of salt — see its own caveat below) specifically called out
+padding-based evasion as a live class: it reports F5, Cloudflare, and
+Fortinet defaulting to **fail-open** on oversized bodies, and gives a
+headline Cloudflare detection rate of 63.46% against its padded-RCE dataset
+(React2Shell-style). [Check Point blog, 2026](https://blog.checkpoint.com/securing-the-cloud/waf-security-test-results-2026-why-prevention-first-matters-more-than-ever/)
+
+**What shipped:** `waftest/mutate/transforms.py` now has 6 new transforms —
+`oversize_pad_8kb` / `_16kb` / `_32kb` / `_64kb` / `_128kb` / `_1mb` — each
+padding the body with junk bytes so the real payload starts past that exact
+documented cutoff. They are **opt-in only**, via a new `--oversize` flag on
+`bypass`/`scan`, and are deliberately NOT combined with the rest of a
+category's transforms or with each other (`chains.py`'s `extra_transforms`
+mechanism adds them as standalone, plain-encoded, single-transform probes) —
+a ~1 MiB probe should never silently multiply into a combinatorial explosion.
+They also survive a tight `--max-chains` cap rather than being truncated
+away, since an explicit `--oversize` request shouldn't be silently dropped.
+
+```bash
+# Does this Cloud Armor / AWS WAF / Cloudflare deployment inspect the whole
+# body, or only a size-limited prefix?
+waftest bypass --target https://api.example.com/v1/search --param q \
+    --category sqli --points body_json --oversize --limit 5 --authorize
+```
+
+A bypass found via an `oversize_pad_*kb` chain tells you exactly which
+documented cutoff the deployment is using — directly actionable for the WAF
+owner (e.g. "raise Cloud Armor's `requestBodyInspectionSize` to the max, or
+add a size-based deny rule ahead of content rules, per AWS's own
+recommended mitigation pattern").
+
+### 6.2 Origin-IP exposure (CDN/WAF bypass by architecture, not by payload) — researched, NOT implemented
+
+**Finding:** for any CDN-fronted WAF (Cloudflare chief among them), an
+attacker who discovers the origin server's real IP address can simply
+connect to it directly, skipping the WAF entirely — no payload mutation
+needed. Published research describes this as common: one widely-cited
+analysis found roughly 60-70% of studied domains leaked their origin IP
+(via DNS history, "ftp"/other subdomains resolving differently, certificate-
+transparency logs, or SPF/MX records), and even Cloudflare's own
+Authenticated Origin Pulls doesn't help once the IP is known — an attacker
+can just point their own Cloudflare (or no CDN at all) at the same origin IP.
+[APNIC — Bypassing CDN WAFs with alternate domain routing](https://blog.apnic.net/2022/05/19/bypassing-cdn-wafs-with-alternate-domain-routing/),
+[Wordfence — The Cloud WAF Bypass Problem](https://www.wordfence.com/?p=15654),
+[Intigriti — Identifying the server's origin IP behind popular reverse proxies](https://www.intigriti.com/researchers/blog/hacking-tools/identifying-servers-origin-ip),
+[Medium — Leveraging Cloudflare's Authenticated Origin Pulls For Pentesting](https://medium.com/@ss23/leveraging-cloudflares-authenticated-origin-pulls-for-pentesting-565c562ef1bb).
+
+**Why this is NOT implemented in waftest:** every technique above is passive
+OSINT against third-party infrastructure the target doesn't control (DNS
+history services, certificate-transparency logs, WHOIS) — it is reconnaissance
+about the target's *infrastructure provider*, not a request waftest sends to
+the target itself. That's a different trust/consent model than everything
+else in this tool (which only ever sends requests to the one `--target` the
+user explicitly authorized). Folding it in would mean waftest silently
+calling third-party OSINT APIs on the user's behalf.
+
+**Design sketch for a future, clearly-separated `waftest origin-check`
+command:** query public, passive-only sources (crt.sh certificate-
+transparency logs, a DNS-history API) for IPs historically associated with
+the target's hostname; for each candidate IP, make ONE plain HTTP(S)
+request directly to that IP with the target's `Host:` header set, and report
+only "this candidate IP responded with content matching/resembling the
+target" — never attempt to bypass anything through it. Gate behind its own
+explicit consent (same pattern as `desync`), since a positive result is
+actionable intelligence about exposed infrastructure. Deferred to a later
+pass; flagged here so it isn't lost.
+
+### 6.3 Fingerprinting — Google Cloud Armor / Google Front End added
+
+`waftest/fingerprint.py`'s signature table had Cloudflare and "AWS WAF /
+CloudFront" but nothing for Google Cloud Armor. Cloud Armor itself adds no
+distinctive header (it's enforced at Google Front End, the same edge layer
+behind most Google Cloud HTTP(S) load balancers), so the new signature keys
+on GFE's own `Server: Google Frontend` header, `X-Cloud-Trace-Context`, and
+Cloud Armor's block-page wording — the same approach the vendor's own
+[security policy overview](https://cloud.google.com/armor/docs/security-policy-overview)
+describes for identifying a Cloud-Armor-fronted target. Cloudflare's and AWS
+WAF's signatures were also widened slightly (added `cf-mitigated`, `__cf_bm`,
+`x-amzn-waf-action`, and block-page body phrases) based on the same research
+pass.
+
+## 7. False-positive classification accuracy — confirmed vs. ambiguous
+
+**Problem found in dogfooding:** running `legit` against the bundled mock
+WAF, a `PATCH /api/v1/users/me` request was reported as a "false positive"
+because the mock server returned `501 Not Implemented` — it never implements
+PATCH at all. That's correctly "blocked" by the default signature (501 is
+one of the default block-status codes), but it's **not a WAF finding** — the
+WAF never saw that request; the backend itself doesn't support the method.
+Reporting that as a WAF false positive would send the wrong bug to the wrong
+team.
+
+**Fix:** `classify.py` adds `block_confidence(resp, sig)`, called whenever
+`classify()` already returned `BLOCKED`. It returns `"high"` when there is
+real, content-based evidence of a WAF decision — a learned/known body marker
+matched, or a connection reset — and `"low"` when the only evidence is a
+status code that is **commonly an unrelated application/transport
+condition**: `400, 404, 405, 415, 422, 501` (wrong method, routing miss,
+validation error, not-implemented). A bare `403` (or any status outside that
+ambiguous set) stays `"high"` — it remains the classic, trustworthy WAF
+status even with no body marker.
+
+`legit.py`'s `LegitResult` now carries this as `confidence`, with
+`is_confirmed_false_positive` / `is_ambiguous_false_positive` properties, and
+`LegitRun.confirmed_false_positives` / `.ambiguous_false_positives`
+aggregates. The CLI, JSON, and HTML reports all now show the split instead
+of one undifferentiated "false positive" count. Re-running the same `legit`
+file against the mock WAF after this fix: **0 confirmed false positives, 1
+ambiguous** (the PATCH/501 case) — exactly the intended outcome, verified
+live, not just in unit tests (which also cover it: `test_classify.py`'s
+`test_block_confidence_low_on_bare_501_with_no_marker` and siblings).
+
+---
+
+## 8. Sources consulted
 
 - OWASP CRS — [False Positives and Tuning](https://coreruleset.org/docs/concepts/false_positives_tuning), [Paranoia Levels](https://coreruleset.org/docs/concepts/paranoia_levels)
 - Demetrio, Valenza, Costa, Lagorio — *WAF-A-MoLE: Evading Web Application Firewalls through Adversarial Machine Learning* (SAC 2020) — [arXiv:2001.01952](https://arxiv.org/pdf/2001.01952); tool: [github.com/AvalZ/waf-a-mole](https://github.com/AvalZ/waf-a-mole)
@@ -216,6 +354,11 @@ investment precisely because nothing in this space covers it either.
 - dev.to — [GraphQL security: what WAAPs miss and how to fix it](https://dev.to/falconsedge68483/graphql-security-what-waaps-miss-and-how-to-fix-it-1gnj)
 - arXiv 2602.09606 — *When Handshakes Tell the Truth: Detecting Web Bad Bots via TLS Fingerprints* (2026)
 - Cloudflare Docs — [JA3/JA4 Fingerprint](https://developers.cloudflare.com/bots/additional-configurations/ja3-ja4-fingerprint/index.md); Auth0 — [Strengthening Bot Detection with JA4 Signals](https://auth0.com/blog/strengthening-bot-detection-ja4-signals/)
+- AWS WAF Docs — [Oversize request components](https://docs.aws.amazon.com/waf/latest/developerguide/waf-oversize-request-components.html)
+- Google Cloud Armor Docs — [Request body content parsing](https://docs.cloud.google.com/armor/docs/content-parsing); PortSwigger Daily Swig — [Google WAF bypassed via oversized POST requests](https://portswigger.net/daily-swig/google-waf-bypassed-via-oversized-post-requests); 0xcriminal — [Google Cloud WAF 8KB size bypass](https://0xcriminal.gitbook.io/fdmyvkhtguuyb/waf-bypasses-in-aws-and-google-cloud-demo/google-cloud-waf/google-cloud-waf-8kb-size-bypass)
+- Cloudflare Changelog — [WAF max payload size change](https://developers.cloudflare.com/changelog/2025-12-05-waf-max-payload-size-change/); Black Hills InfoSec — [Bypassing WAFs Using Oversized Requests](https://www.blackhillsinfosec.com/?p=35915); Quarkslab — [In WAF We Should Not Trust](https://blog.quarkslab.com/in-waf-we-should-not-trust.html)
+- Check Point — [WAF Security Test Results 2026](https://blog.checkpoint.com/securing-the-cloud/waf-security-test-results-2026-why-prevention-first-matters-more-than-ever/) (vendor-run benchmark; read as such)
+- APNIC — [Bypassing CDN WAFs with alternate domain routing](https://blog.apnic.net/2022/05/19/bypassing-cdn-wafs-with-alternate-domain-routing/); Wordfence — [The Cloud WAF Bypass Problem](https://www.wordfence.com/?p=15654); Intigriti — [Identifying the server's origin IP](https://www.intigriti.com/researchers/blog/hacking-tools/identifying-servers-origin-ip)
 
 All claims above are attributed to a specific source; where a source was a
 vendor blog rather than peer-reviewed research (noted inline in each

@@ -290,5 +290,56 @@ def t_graphql_nested_relocate(s: str) -> str:
     return s
 
 
+# --------------------------------------------------------------------------
+# Cloud-WAF body-inspection size-limit bypass ("oversize" techniques).
+#
+# Every major cloud WAF only inspects the FIRST N bytes of a request body —
+# the rest passes straight to the origin unexamined. Pad the body past that
+# cutoff and the real payload is never seen. Documented, vendor-confirmed
+# limits (not a guess):
+#   - AWS WAF: hard 8 KiB limit on Application Load Balancer / AppSync (not
+#     configurable there); 16 KiB default (configurable up to 64 KiB) on
+#     CloudFront/API Gateway/Cognito/App Runner/Verified Access.
+#     https://docs.aws.amazon.com/waf/latest/developerguide/waf-oversize-request-components.html
+#   - Google Cloud Armor: inspects up to 64 KiB by default, configurable
+#     DOWN to 8/16/32/48 KiB — never up. A body larger than the configured
+#     limit (commonly still 8 KiB in many real deployments, per Kloudle's
+#     and 0xcriminal's published GCP/AWS bypass write-ups) is simply not
+#     inspected past that point.
+#     https://docs.cloud.google.com/armor/docs/content-parsing
+#   - Cloudflare: historically 8 KiB (free) / 128 KiB (Enterprise); as of
+#     Cloudflare's Dec 2025 changelog, raised toward 1 MiB on paid/enterprise
+#     zones (figures vary by plan/date — always re-verify against the live
+#     target with this technique rather than trusting any one number).
+#     https://developers.cloudflare.com/changelog/2025-12-05-waf-max-payload-size-change/
+#
+# These are registered under category "oversize", not "*" — they are opt-in
+# only (via --oversize on `bypass`/`scan`), never combined automatically,
+# since a single probe here can be ~1 MB. See docs/RESEARCH_AND_ROADMAP.md.
+# --------------------------------------------------------------------------
+def _make_oversize_pad(name: str, cutoff_bytes: int, categories: str = "oversize"):
+    @transform(name, categories)
+    def _pad(s: str, _cutoff=cutoff_bytes) -> str:
+        return ("A" * (_cutoff + 256)) + s
+    _pad.__doc__ = (
+        f"Pad with {cutoff_bytes + 256} junk bytes so the real payload starts "
+        f"past the documented {cutoff_bytes // 1024} KiB body-inspection cutoff."
+    )
+    return _pad
+
+
+oversize_pad_8kb = _make_oversize_pad("oversize_pad_8kb", 8 * 1024)
+oversize_pad_16kb = _make_oversize_pad("oversize_pad_16kb", 16 * 1024)
+oversize_pad_32kb = _make_oversize_pad("oversize_pad_32kb", 32 * 1024)
+oversize_pad_64kb = _make_oversize_pad("oversize_pad_64kb", 64 * 1024)
+oversize_pad_128kb = _make_oversize_pad("oversize_pad_128kb", 128 * 1024)
+oversize_pad_1mb = _make_oversize_pad("oversize_pad_1mb", 1024 * 1024)
+
+OVERSIZE_TRANSFORMS: List[str] = [
+    "oversize_pad_8kb", "oversize_pad_16kb", "oversize_pad_32kb",
+    "oversize_pad_64kb", "oversize_pad_128kb", "oversize_pad_1mb",
+]
+
+
 def mutate_names() -> List[str]:
     return list(TRANSFORMS)

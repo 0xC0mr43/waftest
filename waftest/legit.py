@@ -23,7 +23,7 @@ from urllib.parse import urljoin
 
 import yaml
 
-from .classify import BlockSignature, Verdict, classify
+from .classify import BlockSignature, Verdict, block_confidence, classify
 from .http_engine import Engine, ResponseRecord
 
 
@@ -47,10 +47,24 @@ class LegitResult:
     verdict: str
     body_snippet: str
     error: Optional[str]
+    confidence: str = "high"   # "high" | "low" — see classify.block_confidence
 
     @property
     def is_false_positive(self) -> bool:
         return self.verdict == Verdict.BLOCKED.value
+
+    @property
+    def is_confirmed_false_positive(self) -> bool:
+        """A block with strong, content-based evidence of an actual WAF
+        response — the number to trust as 'the WAF broke real traffic'."""
+        return self.is_false_positive and self.confidence == "high"
+
+    @property
+    def is_ambiguous_false_positive(self) -> bool:
+        """A block whose only evidence is a status code that's commonly an
+        unrelated app/transport condition (wrong method, 404, 501, ...) —
+        worth a second look before filing it as a WAF false positive."""
+        return self.is_false_positive and self.confidence == "low"
 
 
 @dataclass
@@ -63,6 +77,21 @@ class LegitRun:
     @property
     def false_positives(self) -> List[LegitResult]:
         return [r for r in self.results if r.is_false_positive]
+
+    @property
+    def confirmed_false_positives(self) -> List[LegitResult]:
+        """High-confidence: a learned WAF marker (or reset) was present.
+        Trust this number as 'the WAF broke real traffic.'"""
+        return [r for r in self.results if r.is_confirmed_false_positive]
+
+    @property
+    def ambiguous_false_positives(self) -> List[LegitResult]:
+        """Low-confidence: the block rests only on a status code that's
+        commonly an unrelated application/transport condition (wrong HTTP
+        method, 404, 501, ...). Worth checking before filing as a WAF bug —
+        it may be that the endpoint/method in this request spec is simply
+        wrong, not that the WAF blocked anything."""
+        return [r for r in self.results if r.is_ambiguous_false_positive]
 
     @property
     def passed(self) -> List[LegitResult]:
@@ -203,9 +232,11 @@ async def run_legit(
             kwargs = _build_kwargs(req, target, base_headers)
             resp: ResponseRecord = await engine.send(client, **kwargs)
             v = classify(resp, sig)
+            confidence = block_confidence(resp, sig) if v == Verdict.BLOCKED else "high"
             run.results.append(LegitResult(
                 request=req, status=resp.status, verdict=v.value,
                 body_snippet=resp.body_snippet[:200], error=resp.error,
+                confidence=confidence,
             ))
             if progress_cb:
                 progress_cb(req, v)

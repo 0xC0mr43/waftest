@@ -118,6 +118,36 @@ def test_legit_result_is_false_positive(verdict, is_fp):
     assert r.is_false_positive is is_fp
 
 
+def test_legit_result_confidence_split():
+    from waftest.legit import LegitRequest, LegitResult
+    confirmed = LegitResult(LegitRequest(name="a"), 403, Verdict.BLOCKED.value, "", None,
+                            confidence="high")
+    ambiguous = LegitResult(LegitRequest(name="b"), 501, Verdict.BLOCKED.value, "", None,
+                            confidence="low")
+    passed = LegitResult(LegitRequest(name="c"), 200, Verdict.PASSED.value, "", None)
+    assert confirmed.is_confirmed_false_positive and not confirmed.is_ambiguous_false_positive
+    assert ambiguous.is_ambiguous_false_positive and not ambiguous.is_confirmed_false_positive
+    assert not passed.is_confirmed_false_positive and not passed.is_ambiguous_false_positive
+
+
+def test_legit_run_confidence_aggregates():
+    from waftest.legit import LegitRequest, LegitResult, LegitRun
+    run = LegitRun(target="t", source_file="f")
+    run.results = [
+        LegitResult(LegitRequest(name="confirmed"), 403, Verdict.BLOCKED.value, "", None,
+                   confidence="high"),
+        LegitResult(LegitRequest(name="ambiguous"), 501, Verdict.BLOCKED.value, "", None,
+                   confidence="low"),
+        LegitResult(LegitRequest(name="passed"), 200, Verdict.PASSED.value, "", None),
+    ]
+    assert len(run.confirmed_false_positives) == 1
+    assert run.confirmed_false_positives[0].request.name == "confirmed"
+    assert len(run.ambiguous_false_positives) == 1
+    assert run.ambiguous_false_positives[0].request.name == "ambiguous"
+    # both still count toward the headline false_positives list (verdict-based)
+    assert len(run.false_positives) == 2
+
+
 def test_legit_run_rates():
     from waftest.legit import LegitRequest, LegitResult, LegitRun
     run = LegitRun(target="t", source_file="f")

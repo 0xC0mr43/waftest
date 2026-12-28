@@ -83,3 +83,39 @@ def test_graphql_transforms_registered_and_safe():
 def test_graphql_alias_wrap_preserves_braces():
     out = TRANSFORMS["graphql_alias_wrap"]("{user{id}}")
     assert out.startswith("{") and out.endswith("}") and "q:" in out
+
+
+def test_oversize_pad_transforms_exceed_documented_cutoffs():
+    from waftest.mutate.transforms import OVERSIZE_TRANSFORMS
+    assert OVERSIZE_TRANSFORMS == [
+        "oversize_pad_8kb", "oversize_pad_16kb", "oversize_pad_32kb",
+        "oversize_pad_64kb", "oversize_pad_128kb", "oversize_pad_1mb",
+    ]
+    payload = "<script>alert(1)</script>"
+    cutoffs = {"oversize_pad_8kb": 8 * 1024, "oversize_pad_16kb": 16 * 1024,
+               "oversize_pad_1mb": 1024 * 1024}
+    for name, cutoff in cutoffs.items():
+        out = TRANSFORMS[name](payload)
+        assert len(out) > cutoff
+        assert out.endswith(payload)                 # payload itself unmodified
+        assert out.index(payload) > cutoff            # payload STARTS past the cutoff
+
+
+def test_build_chains_extra_transforms_are_single_plain_chains_not_combined():
+    chains = build_chains("xss", depth=1, encoders=["url"], max_chains=100,
+                          extra_transforms=["oversize_pad_8kb", "oversize_pad_16kb"])
+    oversize_chains = [c for c in chains if c.transforms and c.transforms[0].startswith("oversize_pad")]
+    assert len(oversize_chains) == 2
+    for c in oversize_chains:
+        assert c.encoder == "plain"          # never combined with another encoder
+        assert len(c.transforms) == 1        # never combined with another transform
+
+
+def test_build_chains_extra_transforms_survive_a_tight_max_chains_cap():
+    # The explicit --oversize request must not be silently truncated away by
+    # a small --max-chains that the (much larger) combinatorial set would fill.
+    chains = build_chains("xss", depth=2, encoders=["plain", "url"], max_chains=3,
+                          extra_transforms=["oversize_pad_8kb", "oversize_pad_16kb"])
+    assert len(chains) == 3
+    names = {c.transforms[0] for c in chains if c.transforms}
+    assert "oversize_pad_8kb" in names and "oversize_pad_16kb" in names

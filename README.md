@@ -252,6 +252,29 @@ faster. On by default; disable with `--no-learn`, or point elsewhere with
 `--stats-file`. See [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md)
 for the research behind this and the full improvement roadmap.
 
+## Finding cloud-WAF limitations: body-inspection size limits (`--oversize`)
+
+Every major cloud WAF only inspects a size-limited *prefix* of the request
+body — AWS WAF (8 KiB hard limit on ALB/AppSync, up to 64 KiB elsewhere),
+Google Cloud Armor (64 KiB default, often tuned down to 8 KiB), and
+Cloudflare (historically 8 KiB free / 128 KiB Enterprise, moving toward
+1 MiB) all document this. Anything past that cutoff reaches the origin
+completely unexamined. `--oversize` adds one probe per documented cutoff —
+8/16/32/64/128 KiB and 1 MiB — padding the body so the real payload starts
+past it:
+
+```bash
+waftest bypass --target https://api.example.com/v1/search --param q \
+    --category sqli --points body_json --oversize --limit 5 --authorize
+```
+
+Opt-in only (never combined into default runs — each probe can be up to
+~1 MiB), and most meaningful against a body-carrying `--points` such as
+`body_json`/`xml_body`/`multipart`. See
+[`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §6 for the
+full research, citations, and the architectural origin-IP-exposure risk
+(researched, deliberately not automated — see §6.2 for why).
+
 ## Ensuring the WAF doesn't block legitimate traffic (post-implementation check)
 
 Catching attacks is only half the job — a WAF that also breaks real users is a
@@ -271,8 +294,16 @@ and replay it"* — see [coreruleset.org](https://coreruleset.org/docs/concepts/
 2. **`waftest legit` — the authoritative check.** Generic strings can't prove
    *your* app still works. `legit` replays **your own real API requests**
    verbatim (no mutation, no injection-point wrapping — exactly as your app
-   sends them) and reports every one the WAF blocked as an unambiguous false
-   positive, with status code and a report row.
+   sends them) and reports every one the WAF blocked as a false positive.
+
+   Every block is also classified by **confidence**, so you don't chase the
+   wrong bug: a *confirmed* false positive carries real, content-based
+   evidence of a WAF decision (a learned/known block marker, or a connection
+   reset); an *ambiguous* one rests only on a status code that's commonly an
+   unrelated application/transport condition — `400, 404, 405, 415, 422, 501`
+   — e.g. a method the backend never implemented, not something the WAF
+   touched. Report it as an ambiguous result and go check the request itself
+   first.
 
 ```bash
 waftest legit --file my_real_requests.yaml --target https://staging.yourapp.com \
@@ -318,6 +349,19 @@ to fold the real-traffic check into the single combined report, and
       [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §3.1).
       The exploit-confirming "canary" technique remains deliberately
       unimplemented — see that section for why.
+- [x] **Cloud-WAF body-inspection size-limit bypass** (`--oversize`): 6
+      opt-in probes (8/16/32/64/128 KiB, 1 MiB) targeting the documented
+      inspection cutoffs of AWS WAF, Google Cloud Armor, and Cloudflare —
+      see [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §6.1.
+- [x] **Google Cloud Armor / Google Front End fingerprinting** added to
+      `fingerprint`'s signature table (§6.3).
+- [x] **False-positive classification accuracy**: `legit` now splits
+      blocks into *confirmed* (evidence-backed) vs. *ambiguous*
+      (status-only, commonly an unrelated app/method error) — §7.
+- [ ] Origin-IP-exposure check (`waftest origin-check`, passive-OSINT-only,
+      its own consent gate) — researched, design sketched, not yet built
+      (§6.2 — deliberately deferred: different trust model than the rest of
+      the tool).
 - [ ] TLS/JA3-JA4 fingerprint impersonation for `--bot` testing (`curl_cffi`;
       see §3.2 of the research doc).
 - [ ] Latency/timing-based DoS-amplification signal (GraphQL complexity, §3.3).

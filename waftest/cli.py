@@ -41,7 +41,7 @@ from .fingerprint import fingerprint as run_fingerprint
 from .http_engine import API_POINTS, INJECTION_POINTS, Engine
 from .mutate.chains import DEFAULT_ENCODERS
 from .mutate.encoders import ENCODERS
-from .mutate.transforms import TRANSFORMS
+from .mutate.transforms import OVERSIZE_TRANSFORMS, TRANSFORMS
 
 console = Console()
 _err = Console(stderr=True)
@@ -253,10 +253,16 @@ def _print_calibration(cal) -> None:
                    "(default: on). Stats persist in --stats-file.")
 @click.option("--stats-file", default=DEFAULT_STATS_PATH,
               help="Where chain-success stats are stored/read (default: ~/.waftest/chain_stats.json).")
+@click.option("--oversize", is_flag=True,
+              help="Also test the documented cloud-WAF body-inspection size-limit bypass: "
+                   "pad the body past 8/16/32/64/128 KiB and 1 MiB (AWS WAF/Google Cloud Armor/"
+                   "Cloudflare all only inspect a prefix of the body). One extra probe per "
+                   "cutoff per payload/point — recommended with a body-carrying --points "
+                   "(e.g. body_json) and a small --limit, since each probe is up to ~1 MiB.")
 def bypass_cmd(target, method, categories, points, api, bot, param, headers, depth, encoders_opt,
                max_chains, limit, all_chains, max_requests, workers, rate_delay, timeout,
                retries, insecure, proxy, block_status, block_regex, no_calibrate,
-               json_out, html_out, authorize, fail_on_bypass, learn, stats_file):
+               json_out, html_out, authorize, fail_on_bypass, learn, stats_file, oversize):
     from .bypass import run_bypass  # local import keeps 'list' fast
     from . import report as report_mod
 
@@ -308,6 +314,7 @@ def bypass_cmd(target, method, categories, points, api, bot, param, headers, dep
             depth=depth, encoders=enc_list, max_chains=max_chains, limit=limit,
             first_only=not all_chains, max_requests=max_requests, progress_cb=progress,
             learn=learn, stats_path=stats_file,
+            extra_transforms=OVERSIZE_TRANSFORMS if oversize else None,
         ))
 
     _print_summary(run)
@@ -431,15 +438,25 @@ def _print_legit(run) -> None:
     t.add_column("name"); t.add_column("method"); t.add_column("status", justify="right")
     t.add_column("verdict")
     for r in run.results:
-        color = "red" if r.is_false_positive else ("yellow" if r.verdict == "unresolved" else "green")
-        label = "BLOCKED (false positive)" if r.is_false_positive else r.verdict
+        if r.is_confirmed_false_positive:
+            color, label = "red", "BLOCKED (false positive)"
+        elif r.is_ambiguous_false_positive:
+            color, label = "yellow", "blocked (LOW CONFIDENCE — may be unrelated error)"
+        elif r.verdict == "unresolved":
+            color, label = "yellow", "unresolved"
+        else:
+            color, label = "green", r.verdict
         t.add_row(r.request.name, r.request.method, str(r.status), f"[{color}]{label}[/]")
     console.print(t)
     console.print(
         f"[bold]Legit pass rate:[/] {run.legit_pass_rate}%   "
-        f"[bold red]False positives:[/] {len(run.false_positives)}/{run.total_requests}")
-    for r in run.false_positives:
+        f"[bold red]Confirmed false positives:[/] {len(run.confirmed_false_positives)}/{run.total_requests}   "
+        f"[yellow]Ambiguous (low-confidence):[/] {len(run.ambiguous_false_positives)}")
+    for r in run.confirmed_false_positives:
         console.print(f"  [red]FALSE POSITIVE[/] {r.request.method} {r.request.url} -> status {r.status}")
+    for r in run.ambiguous_false_positives:
+        console.print(f"  [yellow]AMBIGUOUS[/] {r.request.method} {r.request.url} -> status {r.status} "
+                      f"[dim](commonly an unrelated app/method error — verify before filing as a WAF bug)[/]")
 
 
 # ---------------------------------------------------------------------------
@@ -654,6 +671,9 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
 @click.option("--no-wafw00f", is_flag=True)
 @click.option("--legit-file", "legit_file", default=None, type=click.Path(exists=True, dir_okay=False),
               help="YAML/JSON file (or Postman export) of YOUR real requests; replayed verbatim as a 5th phase.")
+@click.option("--oversize", is_flag=True,
+              help="Also test the cloud-WAF body-inspection size-limit bypass "
+                   "(8/16/32/64/128 KiB, 1 MiB padding) in the bypass phase.")
 @click.option("--json", "json_out", default=None)
 @click.option("--html", "html_out", default=None)
 @click.option("--authorize", is_flag=True)
@@ -661,7 +681,7 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
 @click.option("--fail-on-block", is_flag=True, help="Also exit non-zero if --legit-file found a false positive.")
 def scan_cmd(target, method, categories, points, api, bot, param, headers, depth, limit, max_chains,
              workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
-             no_calibrate, no_wafw00f, legit_file, json_out, html_out, authorize, fail_on_bypass,
+             no_calibrate, no_wafw00f, legit_file, oversize, json_out, html_out, authorize, fail_on_bypass,
              fail_on_block):
     from .bypass import run_bypass
     from .legit import load_legit_requests, run_legit
@@ -720,6 +740,7 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
             eng, target, attack_cats, sig, method=method, points=point_list,
             param=param, base_headers=base_headers, depth=depth, max_chains=max_chains,
             limit=limit, first_only=True, progress_cb=progress,
+            extra_transforms=OVERSIZE_TRANSFORMS if oversize else None,
         ))
     _print_summary(bypass_run)
 

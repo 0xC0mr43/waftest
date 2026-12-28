@@ -67,8 +67,19 @@ def build_chains(
     depth: int = 2,
     encoders: Optional[Sequence[str]] = None,
     max_chains: Optional[int] = None,
+    extra_transforms: Optional[Sequence[str]] = None,
 ) -> List[MutationChain]:
-    """Enumerate mutation chains for *category* up to *depth* transforms."""
+    """Enumerate mutation chains for *category* up to *depth* transforms.
+
+    *extra_transforms* (e.g. the cloud-WAF oversize-body-cutoff transforms,
+    opt-in via ``--oversize``) are added as their OWN single-transform,
+    plain-encoded chains — never combined with the category's regular
+    transforms or with each other. Combining a ~1 MiB body padder with every
+    other transform/encoder combo would be both wasteful and a much larger
+    footprint on the target than this feature is meant to have; one probe
+    per documented size cutoff is enough to answer "is the body inspected
+    past this point?".
+    """
     encoders = list(encoders) if encoders else DEFAULT_ENCODERS
     for e in encoders:
         if e not in ENCODERS:
@@ -76,6 +87,12 @@ def build_chains(
 
     tnames = _transforms_for(category)
     chains: List[MutationChain] = []
+
+    # extra_transforms first: an explicit --oversize request should never be
+    # silently dropped by a small --max-chains cap truncating the (much
+    # larger) combinatorial list below.
+    for name in (extra_transforms or ()):
+        chains.append(MutationChain(transforms=(name,), encoder="plain"))
 
     for k in range(0, depth + 1):
         for combo in itertools.combinations(tnames, k):

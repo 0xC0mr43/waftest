@@ -19,8 +19,19 @@ from .http_engine import Engine, build_request
 
 # name -> dict of signal regexes. Any hit contributes to a match.
 SIGNATURES: Dict[str, Dict[str, str]] = {
-    "Cloudflare": {"header": r"cf-ray|__cflb|cf-cache-status", "cookie": r"__cfduid|cf_clearance", "server": r"cloudflare"},
-    "AWS WAF / CloudFront": {"header": r"x-amz|x-amzn-RequestId|x-amz-cf-id", "server": r"awselb|cloudfront"},
+    "Cloudflare": {"header": r"cf-ray|__cflb|cf-cache-status|cf-mitigated|nel:.*report-to.*cf",
+                   "cookie": r"__cfduid|cf_clearance|__cf_bm",
+                   "server": r"cloudflare", "body": r"cloudflare|attention required|cf-error-details"},
+    "AWS WAF / CloudFront": {"header": r"x-amz|x-amzn-RequestId|x-amz-cf-id|x-amzn-waf-action",
+                             "server": r"awselb|cloudfront",
+                             "body": r"forbidden.{0,40}aws|request blocked.{0,40}aws"},
+    # Google Cloud Armor sits behind Google Front End (GFE) — Cloud Armor
+    # itself adds no distinctive header, so fingerprinting relies on GFE's
+    # own signature plus Cloud Armor's block-page wording.
+    # https://cloud.google.com/armor/docs/security-policy-overview
+    "Google Cloud Armor / GFE": {"server": r"google\s*frontend|gfe",
+                                 "header": r"x-cloud-trace-context",
+                                 "body": r"google cloud armor|this request has been blocked"},
     "Akamai": {"header": r"akamai|x-akamai", "server": r"akamaighost", "body": r"akamai"},
     "Imperva Incapsula": {"header": r"x-iinfo|x-cdn", "cookie": r"incap_ses|visid_incap", "body": r"incapsula|_Incapsula_Resource"},
     "F5 BIG-IP ASM": {"cookie": r"TS[0-9a-f]{6,}|BIGipServer", "body": r"the requested url was rejected|support id"},

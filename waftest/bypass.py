@@ -177,6 +177,7 @@ async def run_bypass(
     progress_cb=None,
     learn: bool = True,
     stats_path: str = DEFAULT_STATS_PATH,
+    extra_transforms: Optional[List[str]] = None,
 ) -> BypassRun:
     points = points or ["query", "body_json"]
     run = BypassRun(target=target, signature_summary=sig.to_dict())
@@ -188,7 +189,8 @@ async def run_bypass(
         for category in categories:
             cat = load_category(category)
             payloads = cat.payloads[:limit] if limit else cat.payloads
-            chains = build_chains(category, depth=depth, encoders=encoders, max_chains=max_chains)
+            chains = build_chains(category, depth=depth, encoders=encoders, max_chains=max_chains,
+                                  extra_transforms=extra_transforms)
             if stats is not None:
                 # Try historically-successful chains for this category first —
                 # see chain_stats.py: a cheap, safe analogue of guided

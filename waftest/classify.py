@@ -54,6 +54,37 @@ DEFAULT_BLOCK_MARKERS = re.compile(
 )
 
 
+# Status codes that are frequently just an unrelated application/transport
+# condition (wrong HTTP method, routing miss, validation error, "not
+# implemented") rather than a WAF decision. A block verdict that rests on
+# ONE of these with no supporting body marker is real but low-confidence —
+# exactly the ambiguity behind cases like a PATCH-only endpoint returning
+# 501 Not Implemented on a backend that never saw the WAF at all. This
+# matters most for `legit`: a "false positive" that is really a 405/501 is
+# a bug report to the wrong team if reported as a WAF issue.
+AMBIGUOUS_NON_WAF_STATUSES = {400, 404, 405, 415, 422, 501}
+
+
+def block_confidence(resp: ResponseRecord, sig: BlockSignature) -> str:
+    """'high' or 'low' confidence that a BLOCKED verdict is really a WAF.
+
+    Only meaningful to call when :func:`classify` already returned
+    ``Verdict.BLOCKED`` for *resp*. 'high' whenever a learned/known WAF body
+    marker (or a connection reset) is present — that's strong, content-based
+    evidence. 'low' when the only evidence is a status code that commonly
+    means something unrelated to a WAF (see ``AMBIGUOUS_NON_WAF_STATUSES``).
+    """
+    if resp.reset:
+        return "high"
+    if sig._compiled and sig._compiled.search(resp.body_snippet or ""):
+        return "high"
+    if DEFAULT_BLOCK_MARKERS.search(resp.body_snippet or ""):
+        return "high"
+    if resp.status in AMBIGUOUS_NON_WAF_STATUSES:
+        return "low"
+    return "high"
+
+
 def classify(resp: ResponseRecord, sig: BlockSignature) -> Verdict:
     if resp.reset:
         return Verdict.BLOCKED if sig.reset_is_block else Verdict.UNRESOLVED

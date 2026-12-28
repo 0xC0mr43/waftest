@@ -149,6 +149,13 @@ def score_to_dict(run: ScoreRun) -> dict:
 
 
 def legit_to_dict(run: LegitRun) -> dict:
+    def _fp_entry(r):
+        return {
+            "name": r.request.name, "method": r.request.method, "url": r.request.url,
+            "status": r.status, "confidence": r.confidence,
+            "description": r.request.description, "body_snippet": r.body_snippet,
+        }
+
     return {
         "target": run.target,
         "source_file": run.source_file,
@@ -156,18 +163,15 @@ def legit_to_dict(run: LegitRun) -> dict:
         "legit_pass_rate": run.legit_pass_rate,
         "false_positive_rate": run.false_positive_rate,
         "false_positive_count": len(run.false_positives),
+        "confirmed_false_positive_count": len(run.confirmed_false_positives),
+        "ambiguous_false_positive_count": len(run.ambiguous_false_positives),
         "unresolved_count": len(run.unresolved),
-        "false_positives": [
-            {
-                "name": r.request.name,
-                "method": r.request.method,
-                "url": r.request.url,
-                "status": r.status,
-                "description": r.request.description,
-                "body_snippet": r.body_snippet,
-            }
-            for r in run.false_positives
-        ],
+        "confirmed_false_positives": [_fp_entry(r) for r in run.confirmed_false_positives],
+        "ambiguous_false_positives": [_fp_entry(r) for r in run.ambiguous_false_positives],
+        "note": "'confirmed' blocks carry a learned WAF body marker or reset as evidence; "
+                "'ambiguous' blocks rest only on a status code (404/405/501/...) that is "
+                "commonly an unrelated application/method error, not a WAF decision — "
+                "verify before filing as a WAF false positive.",
         "unresolved": [
             {"name": r.request.name, "method": r.request.method, "url": r.request.url,
              "status": r.status, "error": r.error}
@@ -191,9 +195,14 @@ def write_legit_json(run: LegitRun, path: str, meta: dict) -> None:
 def write_legit_html(run: LegitRun, path: str, meta: dict) -> None:
     rows = []
     for r in run.results:
-        cls = "fp" if r.is_false_positive else ("unresolved" if r.verdict == "unresolved" else "ok")
-        label = {"blocked": "BLOCKED (false positive!)", "passed": "passed",
-                  "unresolved": "unresolved"}[r.verdict]
+        if r.is_confirmed_false_positive:
+            cls, label = "fp", "BLOCKED (confirmed false positive)"
+        elif r.is_ambiguous_false_positive:
+            cls, label = "ambiguous", "blocked (LOW CONFIDENCE — may be an unrelated error)"
+        elif r.verdict == "unresolved":
+            cls, label = "unresolved", "unresolved"
+        else:
+            cls, label = "ok", "passed"
         rows.append(
             "<tr class='{cls}'><td>{name}</td><td>{method}</td><td><code>{url}</code></td>"
             "<td>{status}</td><td>{label}</td></tr>".format(
@@ -206,7 +215,8 @@ def write_legit_html(run: LegitRun, path: str, meta: dict) -> None:
         source=_html.escape(run.source_file),
         generated=datetime.utcnow().isoformat() + "Z",
         total=run.total_requests,
-        fp=len(run.false_positives),
+        fp=len(run.confirmed_false_positives),
+        ambiguous=len(run.ambiguous_false_positives),
         rate=run.legit_pass_rate,
         rows="".join(rows) or "<tr><td colspan=5>No requests in file.</td></tr>",
     )
@@ -221,17 +231,23 @@ h1{{font-size:1.4rem}} table{{border-collapse:collapse;width:100%;margin:1rem 0;
 th,td{{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}
 th{{background:#f0f0f0}} code{{background:#f4f4f4;padding:1px 4px;border-radius:3px;word-break:break-all}}
 tr.fp{{background:#fde8e8}} tr.fp td:last-child{{color:#b00020;font-weight:700}}
-tr.unresolved{{background:#fff8e1}} .meta{{color:#555}}
+tr.ambiguous{{background:#fff8e1}} tr.ambiguous td:last-child{{color:#9a7d00;font-weight:700}}
+tr.unresolved{{background:#f5f5f5}} .meta{{color:#555}}
 .rate{{font-size:1.3rem;font-weight:700}}</style></head><body>
 <h1>waftest — legitimate-traffic false-positive report</h1>
 <p class="meta">Target: <b>{target}</b> &middot; Source file: <code>{source}</code><br>
 Generated: {generated} &middot; Total requests: {total}</p>
-<p class="rate">Legit pass rate: {rate}% &middot; False positives: <span style="color:#b00020">{fp}</span></p>
+<p class="rate">Legit pass rate: {rate}% &middot; Confirmed false positives:
+<span style="color:#b00020">{fp}</span> &middot; Ambiguous (low-confidence):
+<span style="color:#9a7d00">{ambiguous}</span></p>
 <table><tr><th>Name</th><th>Method</th><th>URL</th><th>Status</th><th>Verdict</th></tr>
 {rows}</table>
-<p class="meta">Every row marked BLOCKED is a real request your application
-accepts that the WAF rejected — a genuine false positive to fix, not a
-synthetic test.</p></body></html>"""
+<p class="meta">A row marked "confirmed false positive" carries a learned WAF
+body marker (or connection reset) as evidence — trust it as a real finding.
+A row marked "LOW CONFIDENCE" rests only on a status code (404/405/501/...)
+that is commonly an unrelated application/method error, not a WAF decision —
+double-check the request itself (right method? right path?) before filing it
+as a WAF bug.</p></body></html>"""
 
 
 def desync_to_dict(run: DesyncRun) -> dict:

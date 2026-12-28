@@ -1,5 +1,5 @@
 """Tests for the response classifier and request builder (no network)."""
-from waftest.classify import BlockSignature, Verdict, classify
+from waftest.classify import BlockSignature, Verdict, block_confidence, classify
 from waftest.http_engine import ResponseRecord, build_request
 
 
@@ -54,3 +54,46 @@ def test_build_request_header_and_useragent():
 def test_build_request_path():
     req = build_request("GET", "http://t/api", "../etc", "path")
     assert req["url"].endswith("/api/../etc")
+
+
+def test_block_confidence_high_on_learned_marker():
+    sig = BlockSignature(block_regex="blocked by waf")
+    resp = _resp(403, "Request blocked by WAF")
+    assert classify(resp, sig) == Verdict.BLOCKED
+    assert block_confidence(resp, sig) == "high"
+
+
+def test_block_confidence_high_on_reset():
+    sig = BlockSignature()
+    resp = _resp(None, reset=True)
+    assert block_confidence(resp, sig) == "high"
+
+
+def test_block_confidence_high_on_default_marker():
+    sig = BlockSignature()
+    resp = _resp(200, "Access Denied - incident id 99")
+    assert classify(resp, sig) == Verdict.BLOCKED
+    assert block_confidence(resp, sig) == "high"
+
+
+def test_block_confidence_low_on_bare_501_with_no_marker():
+    # The PATCH-not-implemented case: status-only "block", no body evidence.
+    sig = BlockSignature()
+    resp = _resp(501, "")
+    assert classify(resp, sig) == Verdict.BLOCKED
+    assert block_confidence(resp, sig) == "low"
+
+
+def test_block_confidence_low_on_bare_405_with_no_marker():
+    sig = BlockSignature(block_status={403, 405})
+    resp = _resp(405, "")
+    assert classify(resp, sig) == Verdict.BLOCKED
+    assert block_confidence(resp, sig) == "low"
+
+
+def test_block_confidence_high_on_bare_403_with_no_marker():
+    # 403 is NOT in the ambiguous set — a bare 403 is still the classic,
+    # trustworthy WAF status even with no body marker.
+    sig = BlockSignature()
+    resp = _resp(403, "")
+    assert block_confidence(resp, sig) == "high"

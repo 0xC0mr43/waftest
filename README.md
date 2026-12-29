@@ -240,6 +240,59 @@ waftest bypass --target http://127.0.0.1:8080/search --authorize --limit 10
 | `--block-status` / `--block-regex` | Manual block signature (skip calibration). |
 | `--fail-on-bypass` | Exit non-zero if any bypass found (CI gating). |
 | `--authorize` | Acknowledge authorization (skips the prompt). |
+| `--methods` | Comma list of HTTP methods to sweep in one run (see below). |
+| `--sarif` | Write findings as SARIF 2.1.0 (GitHub code scanning / CI dashboards). |
+
+## Testing method-wise: does the WAF inspect every verb equally?
+
+WAF rule engines frequently apply uneven inspection depth per HTTP method —
+tight on `GET` query params, loose on `PUT`/`PATCH`/`DELETE` bodies, or vice
+versa. `--method` picks one verb for a run; `--methods` sweeps several in one
+go and prints a side-by-side comparison, calibrating the block signature
+separately per method (a WAF's signature, or whether it blocks at all, can
+differ by verb):
+
+```bash
+waftest bypass --target https://api.example.com/v1/users --param name \
+    --methods GET,POST,PUT,PATCH,DELETE --category sqli,xss --authorize \
+    --json sweep.json --html sweep.html
+```
+
+Console output adds a **method comparison table** (requests / raw-missed /
+mutation-bypass / false negatives / average protection rate per method) and
+flags the weakest one. `--json`/`--html` switch to a combined report keyed by
+method (`by_method.<METHOD>.findings`) instead of the single-method shape.
+
+## Checking this into a real project: regression diffing (`waftest diff`)
+
+A one-off scan tells you *today's* state. Once waftest is checked into a
+project, the useful question becomes "did anything get **worse**?" after a
+WAF rule change, a CRS/vendor update, or an app deploy — not re-reading a
+whole report by eye every time.
+
+```bash
+# Baseline, before a change
+waftest bypass --target https://api.example.com --authorize --json before.json
+
+# ...WAF rules change, or the app deploys...
+waftest bypass --target https://api.example.com --authorize --json after.json
+
+# What changed?
+waftest diff before.json after.json --fail-on-regression
+```
+
+`diff` reads any report shape waftest produces (`bypass`, `scan`, or a
+`--methods` sweep) and reports:
+- **New bypasses** (a regression — something that used to be blocked now gets
+  through, or a brand-new gap) — identified by `(category, injection point,
+  mutation chain, method)`, not the exact payload text, so harmless
+  corpus/order changes between runs never show up as false regressions.
+- **Resolved bypasses** (fixed since the baseline).
+- The same for `legit`/`scan`'s confirmed false positives, if both reports
+  have a `legit` section.
+
+`--fail-on-regression` exits non-zero on any new bypass or false positive —
+drop it into CI right after a WAF config or app deploy.
 
 ## Testing APIs (REST / GraphQL / SOAP)
 
@@ -501,6 +554,17 @@ These fields are in every JSON report (`score`, `bypass`, `scan`, `legit`)
 and labeled explicitly in the console/HTML output, not buried under generic
 names like "passed"/"blocked".
 
+A third, separate tag — neither a false positive nor a false negative — is
+surfaced wherever a response is classified: `tag: "challenge"` (a JS/CAPTCHA
+interstitial — Cloudflare "Just a moment...", Akamai Bot Manager, hCaptcha/
+reCAPTCHA/Turnstile — answered instead of the real endpoint) or
+`tag: "rate_limited"` (a `429` — capacity throttling, not a content-inspection
+rule). A "passed" verdict on a challenge page is misleading (a scripted client
+got the interstitial, not the real target); a `429` counted as a plain
+"blocked" is equally misleading (it's not a rule the payload's content
+tripped). Findings/`legit` results carry this tag so neither case silently
+distorts the false-positive/false-negative counts.
+
 ## Safety & scope
 
 - Requires explicit authorization acknowledgement before sending traffic.
@@ -564,6 +628,23 @@ names like "passed"/"blocked".
       `content_type_variant`, `multipart_boundary_rfc2231`,
       `body_quoted_printable`, `body_charset_utf7_urlencoded`** — §12.1,
       found via the `/deep-research` workflow.
+- [x] **`--methods` sweep for `bypass`**: test multiple HTTP verbs in one run
+      with a per-method comparison table (requests/raw-missed/mutation-
+      bypass/false negatives/avg protection) and a combined JSON/HTML/SARIF
+      report — exposes WAFs that inspect methods unevenly.
+- [x] **`waftest diff` — baseline/regression comparison** between two JSON
+      reports (`bypass`/`scan`/`--methods` sweep): new vs. resolved bypasses
+      and false positives, identified by (category, point, chain, method) so
+      harmless corpus-order changes never read as regressions;
+      `--fail-on-regression` for CI gating after a WAF/app change. This is
+      the recommended way to use waftest on an ongoing basis once it's
+      checked into a project, rather than only as a one-off audit.
+- [x] **SARIF 2.1.0 output** (`--sarif` on `bypass`/`scan`) — ingestible by
+      GitHub code scanning and most CI security dashboards.
+- [x] **Challenge-page / rate-limit tagging** (`classify.response_tag`):
+      findings and `legit` results are tagged `"challenge"` (Cloudflare/
+      Akamai/hCaptcha/Turnstile interstitials) or `"rate_limited"` (429) so
+      neither silently distorts false-positive/false-negative counts.
 - [ ] Origin-IP-exposure check (`waftest origin-check`, passive-OSINT-only,
       its own consent gate) — researched, design sketched, not yet built
       (§6.2 — deliberately deferred: different trust model than the rest of
@@ -571,7 +652,6 @@ names like "passed"/"blocked".
 - [ ] TLS/JA3-JA4 fingerprint impersonation for `--bot` testing (`curl_cffi`;
       see §3.2 of the research doc).
 - [ ] Latency/timing-based DoS-amplification signal (GraphQL complexity, §3.3).
-- [ ] SARIF output for code-scanning dashboards.
 - [ ] Raw-request / multipart / XML body placeholders.
 - [ ] HAR file import for `legit` (alongside Postman, OpenAPI, and Excel).
 - [ ] HTTP/2-native desync (H2.CL/H2.TE) — requires an HTTP/2 frame-level

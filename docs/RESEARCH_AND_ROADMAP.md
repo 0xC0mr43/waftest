@@ -913,3 +913,88 @@ finding), that is stated rather than presented as settled fact.
 - Wang, Chen, Jiang, Guo, Liu, Zhang, Duan — *Break the Wall from Bottom: Automated Discovery of Protocol-Level Evasion Vulnerabilities in Web Application Firewalls* (IEEE S&P 2024, DOI 10.1109/SP54263.2024.00129) — paper PDF: [eki.im/assets/paper/wafmanis-paper.pdf](https://eki.im/assets/paper/wafmanis-paper.pdf); tool: [github.com/EkiXu/WAFManis](https://github.com/EkiXu/WAFManis); CVE-2023-38199 (ModSecurity/CRS)
 - Akhavani et al. — *WAFFLED: Exploiting Parsing Discrepancies to Bypass Web Application Firewalls* (ACSAC 2025) — [arXiv:2503.10846](https://arxiv.org/html/2503.10846v1); tool: [github.com/sa-akhavani/waffled](https://github.com/sa-akhavani/waffled)
 - Cloudflare — [WAF Managed Ruleset changelog, 2026-10-06](https://developers.cloudflare.com/changelog/post/2026-10-06-waf-release/) (CVE-2026-94127 / F5 BIG-IP APM)
+
+---
+
+## 14. Operational tooling for ongoing/CI use — 2026-12-29 (eighth pass)
+
+The prior seven passes mostly expanded *detection coverage* (more injection
+points, more bypass techniques). This pass instead targeted *how the tool
+gets used once it's actually checked into a project* — the user's own framing
+— where the open questions were operational, not "is there a new CVE to
+implement."
+
+**14.1 `--methods` sweep.** WAF rule engines routinely apply uneven
+inspection depth per HTTP verb — this is implicit in several already-
+implemented findings (`header_method_override`, §11, deliberately exploits a
+GET/POST inspection-scope mismatch), but until now the tool only ever tested
+one method per run, so that unevenness itself was never directly measured.
+`bypass --methods GET,POST,PUT,PATCH,DELETE` now runs the identical
+category/points/payload battery once per method, **calibrating the block
+signature separately per method** (a WAF's signature — or whether it blocks
+at all — can legitimately differ by verb, e.g. a `405` on an unsupported verb
+vs. a real block), and prints a comparison table (requests / raw-missed /
+mutation-bypass / false negatives / average protection rate per method),
+flagging the weakest. `--json`/`--html`/`--sarif` switch to a combined report
+keyed by method when more than one is given. Every `Finding` now carries its
+own `method` field (previously implicit from the single run-wide value),
+which backward-compatibly defaults to `"GET"` for any code reading an older
+report shape.
+
+**14.2 `waftest diff` — baseline/regression comparison.** The single most
+useful thing for *ongoing* use: `waftest diff old.json new.json` reads any
+report shape the tool produces (`bypass`, `scan`, or a `--methods` sweep) and
+reports which bypasses are new since the baseline (a regression — something
+that used to be blocked now gets through, or a brand-new gap), which are
+resolved, and the same for `legit`/`scan`'s confirmed false positives.
+Finding identity is deliberately `(category, injection point, mutation
+chain, method)` — not the exact payload/sent text, which can shift harmlessly
+between runs if the corpus changes order — so a diff never produces false
+regressions from immaterial differences. `--fail-on-regression` gives a CI
+gate for "after a WAF rule change or app deploy, did anything get worse?"
+without re-reading a full report by eye each time. This is original tooling
+design (comparing waftest's own report format against itself), not a
+disclosed external technique — no citation applies.
+
+**14.3 SARIF 2.1.0 output (`--sarif`).** `bypass` and `scan` (single-target)
+can now also write findings as SARIF, the standard static-analysis
+interchange format GitHub code scanning and most CI security dashboards
+ingest natively — letting waftest findings show up alongside other scanners'
+results in a PR/commit check instead of only in waftest's own JSON/HTML.
+Each `Finding` becomes one SARIF result; `level: "error"` for a raw/unmutated
+miss (the WAF never saw the raw payload at all) vs. `level: "warning"` for a
+mutation-chain bypass (the WAF caught the raw form but a transform defeated
+it) — a severity distinction that already existed in the console/HTML output
+(`CRITICAL` vs. `HIGH`) and is now carried into SARIF's own vocabulary.
+
+**14.4 Challenge-page / rate-limit tagging (`classify.response_tag`).**
+Also motivated by real-world checked-in use, not a new bypass technique:
+a scripted client that receives Cloudflare's "Checking your browser..." /
+Akamai Bot Manager / hCaptcha / reCAPTCHA / Turnstile interstitial, or a
+`429`, was previously classified as a plain PASSED or BLOCKED — both
+misleading. A "passed"/200 verdict on a challenge page means the client got
+the *interstitial itself*, not the real endpoint it was testing, which would
+silently understate false negatives in `score`/`bypass` and silently inflate
+or deflate `legit`'s false-positive count depending on which side of the
+signature the challenge page happened to land on; a `429` folded into
+"blocked" conflates capacity-based throttling with an actual WAF
+content-inspection rule. `response_tag()` is deliberately a tag *alongside*
+the existing `Verdict` (BLOCKED/PASSED/UNRESOLVED), not a change to it — so
+every existing report/test that reads `Verdict` is unaffected, and the new
+`tag` field (on `Finding` and `LegitResult`) is purely additive. Challenge
+markers are generic, published vendor-page strings (Cloudflare, Akamai,
+hCaptcha/reCAPTCHA/Turnstile, generic "DDoS protection by..." splash copy) —
+not from a specific paper/CVE, so treated as an engineering heuristic rather
+than a cited research finding.
+
+Full test suite: 174 passing (up from 158 at the end of the seventh pass):
+`tests/test_diff.py` (7, new), `tests/test_report.py` (5, new — first direct
+tests of the report-writer functions in the project), plus 4 new
+`classify.response_tag` tests added to `tests/test_classify.py`. Live-verified
+end-to-end against `examples/mock_waf_server.py`: a `--methods GET,POST`
+sweep produced distinct per-method comparison data, `--sarif` output
+validated as well-formed SARIF 2.1.0 with the expected `ruleId`/`level`/
+`locations` shape, and `waftest diff` correctly identified an intentionally
+introduced new finding (an extra category between two runs) as a regression,
+exiting non-zero under `--fail-on-regression`. Packaging verified clean
+(`python -m build --wheel`), `diff.py` confirmed bundled in the wheel.

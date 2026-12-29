@@ -241,6 +241,12 @@ def _print_calibration(cal) -> None:
 @cli.command("bypass", help="Discover WAF bypasses via mutation (main command).")
 @click.option("--target", required=True, help="Full URL, e.g. https://app.example.com/api/search")
 @click.option("--method", default="GET")
+@click.option("--methods", default=None,
+              help="Comma list of HTTP methods to sweep (e.g. GET,POST,PUT,PATCH,DELETE): "
+                   "runs the full battery once per method, calibrating separately for "
+                   "each, and prints/reports a per-method comparison. Many WAFs inspect "
+                   "methods unevenly (e.g. tight on GET query params, loose on PUT/PATCH/"
+                   "DELETE bodies) — see docs/RESEARCH_AND_ROADMAP.md. Overrides --method.")
 @click.option("--category", "categories", multiple=True,
               help="Payload category (repeatable). Use 'all' for every category.")
 @click.option("--points", default="query,body_json",
@@ -266,6 +272,9 @@ def _print_calibration(cal) -> None:
 @click.option("--no-calibrate", is_flag=True, help="Don't auto-learn block signature.")
 @click.option("--json", "json_out", default=None, help="Write JSON report to this path.")
 @click.option("--html", "html_out", default=None, help="Write HTML report to this path.")
+@click.option("--sarif", "sarif_out", default=None,
+              help="Write a SARIF 2.1.0 report to this path — ingestible by GitHub code "
+                   "scanning and most CI security dashboards alongside the JSON/HTML reports.")
 @click.option("--authorize", is_flag=True, help="Acknowledge you are authorized (skips the prompt).")
 @click.option("--fail-on-bypass", is_flag=True, help="Exit non-zero if any bypass is found (CI gating).")
 @click.option("--learn/--no-learn", default=True,
@@ -287,10 +296,10 @@ def _print_calibration(cal) -> None:
                    "internal (a documented, widespread misconfiguration class — see "
                    "docs/RESEARCH_AND_ROADMAP.md). Run once with and once without this "
                    "flag and diff the results.")
-def bypass_cmd(target, method, categories, points, api, bot, param, headers, depth, encoders_opt,
+def bypass_cmd(target, method, methods, categories, points, api, bot, param, headers, depth, encoders_opt,
                max_chains, limit, all_chains, max_requests, workers, rate_delay, timeout,
                retries, insecure, proxy, block_status, block_regex, no_calibrate,
-               json_out, html_out, authorize, fail_on_bypass, learn, stats_file, oversize,
+               json_out, html_out, sarif_out, authorize, fail_on_bypass, learn, stats_file, oversize,
                spoof_internal_ip):
     from .bypass import run_bypass  # local import keeps 'list' fast
     from . import report as report_mod
@@ -318,51 +327,97 @@ def bypass_cmd(target, method, categories, points, api, bot, param, headers, dep
             # benign belongs to scoring; bot is UA-only (use --bot) — exclude both
             cats = [c for c in available_categories() if not is_benign_category(c) and c != "bot"]
 
+    method_list = [m.strip().upper() for m in methods.split(",") if m.strip()] if methods else [method.upper()]
+
     eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, retries)
 
-    # --- Block signature: manual override, or calibrate. ---
-    sig, _ = _resolve_signature(eng, target, method, point_list[0], param,
-                                base_headers, block_status, block_regex, no_calibrate)
+    console.print(f"[bold]Testing[/] {target} :: categories={cats} points={point_list} "
+                  f"methods={method_list} depth={depth}")
 
-    # --- Run the bypass discovery. ---
-    console.print(f"[bold]Testing[/] {target} :: categories={cats} points={point_list} depth={depth}")
-    results_order: List[str] = []
+    runs_by_method: Dict[str, object] = {}
+    for m in method_list:
+        # --- Block signature: manual override, or calibrate (per method — a
+        # WAF's block signature, or even whether it blocks at all, can differ
+        # by method, e.g. a 405 on an unsupported verb vs. a real WAF block). ---
+        sig, _ = _resolve_signature(eng, target, m, point_list[0], param,
+                                    base_headers, block_status, block_regex, no_calibrate)
 
-    def progress(category, result):
-        results_order.append(category)
-        console.print(
-            f"  [green]✓[/] {category:<10} "
-            f"raw-missed=[red]{result.unmutated_passes}[/] "
-            f"mutation-bypass=[red]{result.mutation_bypasses}[/] "
-            f"protection=[bold]{result.protection_rate}%[/] "
-            f"({result.requests_sent} reqs)"
-        )
+        def progress(category, result, _m=m):
+            console.print(
+                f"  [green]✓[/] {_m:<7} {category:<10} "
+                f"raw-missed=[red]{result.unmutated_passes}[/] "
+                f"mutation-bypass=[red]{result.mutation_bypasses}[/] "
+                f"protection=[bold]{result.protection_rate}%[/] "
+                f"({result.requests_sent} reqs)"
+            )
 
-    with console.status("[cyan]Running bypass discovery…[/]"):
-        run = asyncio.run(run_bypass(
-            eng, target, cats, sig,
-            method=method, points=point_list, param=param, base_headers=base_headers,
-            depth=depth, encoders=enc_list, max_chains=max_chains, limit=limit,
-            first_only=not all_chains, max_requests=max_requests, progress_cb=progress,
-            learn=learn, stats_path=stats_file,
-            extra_transforms=OVERSIZE_TRANSFORMS if oversize else None,
-        ))
+        with console.status(f"[cyan]Running bypass discovery (method={m})…[/]"):
+            run = asyncio.run(run_bypass(
+                eng, target, cats, sig,
+                method=m, points=point_list, param=param, base_headers=base_headers,
+                depth=depth, encoders=enc_list, max_chains=max_chains, limit=limit,
+                first_only=not all_chains, max_requests=max_requests, progress_cb=progress,
+                learn=learn, stats_path=stats_file,
+                extra_transforms=OVERSIZE_TRANSFORMS if oversize else None,
+            ))
+        _print_summary(run)
+        runs_by_method[m] = run
 
-    _print_summary(run)
+    if len(method_list) > 1:
+        _print_method_comparison(runs_by_method)
 
-    meta = {"method": method, "headers": base_headers, "verify_tls": not insecure,
-            "depth": depth, "points": point_list, "version": __version__}
-    if json_out:
-        report_mod.write_json(run, json_out, meta)
-        console.print(f"[green]JSON report:[/] {json_out}")
-    if html_out:
-        report_mod.write_html(run, html_out, meta)
-        console.print(f"[green]HTML report:[/] {html_out}")
+    meta = {"method": method_list[0], "methods": method_list, "headers": base_headers,
+            "verify_tls": not insecure, "depth": depth, "points": point_list, "version": __version__}
 
-    nfind = len(run.all_findings)
+    if len(method_list) == 1:
+        run = runs_by_method[method_list[0]]
+        if json_out:
+            report_mod.write_json(run, json_out, meta)
+            console.print(f"[green]JSON report:[/] {json_out}")
+        if html_out:
+            report_mod.write_html(run, html_out, meta)
+            console.print(f"[green]HTML report:[/] {html_out}")
+        if sarif_out:
+            report_mod.write_sarif(run, sarif_out, meta)
+            console.print(f"[green]SARIF report:[/] {sarif_out}")
+    else:
+        if json_out:
+            report_mod.write_method_sweep_json(runs_by_method, json_out, meta)
+            console.print(f"[green]JSON report (method sweep):[/] {json_out}")
+        if html_out:
+            report_mod.write_method_sweep_html(runs_by_method, html_out, meta)
+            console.print(f"[green]HTML report (method sweep):[/] {html_out}")
+        if sarif_out:
+            report_mod.write_sarif_multi(runs_by_method, sarif_out, meta)
+            console.print(f"[green]SARIF report (method sweep):[/] {sarif_out}")
+
+    nfind = sum(len(r.all_findings) for r in runs_by_method.values())
     if fail_on_bypass and nfind:
-        console.print(f"[red]--fail-on-bypass: {nfind} bypass finding(s).[/]")
+        console.print(f"[red]--fail-on-bypass: {nfind} bypass finding(s) across {len(method_list)} method(s).[/]")
         sys.exit(1)
+
+
+def _print_method_comparison(runs_by_method: dict) -> None:
+    t = Table(title="Method comparison")
+    t.add_column("method"); t.add_column("requests", justify="right")
+    t.add_column("raw-missed", justify="right"); t.add_column("mutation-bypass", justify="right")
+    t.add_column("false negatives", justify="right"); t.add_column("avg protection", justify="right")
+    for m, run in runs_by_method.items():
+        cats = run.categories.values()
+        avg_protection = round(sum(c.protection_rate for c in cats) / len(cats), 1) if cats else 0.0
+        raw_missed = sum(c.unmutated_passes for c in cats)
+        mut_bypass = sum(c.mutation_bypasses for c in cats)
+        t.add_row(m, str(run.total_requests),
+                  f"[red]{raw_missed}[/]" if raw_missed else "0",
+                  f"[red]{mut_bypass}[/]" if mut_bypass else "0",
+                  f"{run.false_negative_count} ({run.false_negative_rate}%)",
+                  f"{avg_protection}%")
+    console.print(t)
+    weakest = min(runs_by_method.items(),
+                  key=lambda kv: sum(c.protection_rate for c in kv[1].categories.values()) / max(len(kv[1].categories), 1))
+    console.print(f"[bold yellow]Weakest method:[/] {weakest[0]} — "
+                  f"if this differs sharply from the others, the WAF likely inspects "
+                  f"methods unevenly.")
 
 
 def _print_summary(run) -> None:
@@ -384,8 +439,13 @@ def _print_summary(run) -> None:
         f"{run.false_negative_count} ({run.false_negative_rate}%)")
     for f in findings[:15]:
         sev = "CRITICAL" if f.kind == "unmutated_pass" else "HIGH"
+        tag_note = ""
+        if f.tag == "challenge":
+            tag_note = " [blue]\\[hit a JS/CAPTCHA challenge page, not the real endpoint][/]"
+        elif f.tag == "rate_limited":
+            tag_note = " [yellow]\\[429 — recheck under less aggressive rate limiting][/]"
         console.print(f"  [red]{sev}[/] {f.category}/{f.point} via "
-                      f"[cyan]{f.chain}[/]  payload=[dim]{f.payload[:60]}[/]")
+                      f"[cyan]{f.chain}[/]  payload=[dim]{f.payload[:60]}[/]{tag_note}")
     if len(findings) > 15:
         console.print(f"  … and {len(findings) - 15} more (see --json/--html report).")
 
@@ -472,7 +532,11 @@ def _print_legit(run) -> None:
     t.add_column("name"); t.add_column("method"); t.add_column("status", justify="right")
     t.add_column("verdict")
     for r in run.results:
-        if r.is_confirmed_false_positive:
+        if r.tag == "challenge":
+            color, label = "blue", "CHALLENGE PAGE (not a clean pass or block)"
+        elif r.tag == "rate_limited":
+            color, label = "yellow", "RATE LIMITED (429 — not a content-inspection block)"
+        elif r.is_confirmed_false_positive:
             color, label = "red", "BLOCKED (false positive)"
             if r.fp_class:
                 label += f" [{r.fp_class}]"
@@ -502,6 +566,15 @@ def _print_legit(run) -> None:
     for r in run.ambiguous_false_positives:
         console.print(f"  [yellow]AMBIGUOUS[/] {r.request.method} {r.request.url} -> status {r.status} "
                       f"[dim](commonly an unrelated app/method error — verify before filing as a WAF bug)[/]")
+    if run.challenged:
+        console.print(
+            f"  [blue]{len(run.challenged)} challenge page(s)[/]: a JS/CAPTCHA interstitial "
+            f"answered instead of the real endpoint — not a false positive or a confirmed "
+            f"pass; a scripted client never actually reached the target here.")
+    if run.rate_limited:
+        console.print(
+            f"  [yellow]{len(run.rate_limited)} rate-limited (429)[/]: capacity throttling, "
+            f"not a WAF content-inspection rule — don't count these as false positives.")
 
 
 # ---------------------------------------------------------------------------
@@ -734,6 +807,9 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
                    "report instead of a single --target. See waftest/targets.py for the format.")
 @click.option("--json", "json_out", default=None)
 @click.option("--html", "html_out", default=None)
+@click.option("--sarif", "sarif_out", default=None,
+              help="Write the bypass phase's findings as SARIF 2.1.0 (single-target only) — "
+                   "ingestible by GitHub code scanning / most CI dashboards.")
 @click.option("--authorize", is_flag=True)
 @click.option("--fail-on-bypass", is_flag=True)
 @click.option("--fail-on-block", is_flag=True, help="Also exit non-zero if --legit-file found a false positive.")
@@ -745,7 +821,7 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
 def scan_cmd(target, method, categories, points, api, bot, param, headers, depth, limit, max_chains,
              workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
              no_calibrate, no_wafw00f, legit_file, oversize, targets_file, json_out, html_out,
-             authorize, fail_on_bypass, fail_on_block, spoof_internal_ip):
+             sarif_out, authorize, fail_on_bypass, fail_on_block, spoof_internal_ip):
     from .legit import load_legit_requests
     from . import report as report_mod
     from .targets import TargetSpec, load_targets
@@ -835,6 +911,9 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
         report_mod.write_scan_html(html_out, meta, fingerprint=fp, calibration=cal,
                                    score=score_run, bypass=bypass_run, legit=legit_run)
         console.print(f"[green]HTML report:[/] {html_out}")
+    if sarif_out:
+        report_mod.write_sarif(bypass_run, sarif_out, meta)
+        console.print(f"[green]SARIF report:[/] {sarif_out}")
 
     nfind = len(bypass_run.all_findings)
     nfp = len(legit_run.false_positives) if legit_run else 0
@@ -844,6 +923,63 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
                   f"{fp.detected[0] if fp.detected else 'WAF unidentified'}"
                   + (f" · {nfp} real-traffic false positive(s)" if legit_run else ""))
     if (fail_on_bypass and nfind) or (fail_on_block and nfp):
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+@cli.command("diff", help="Compare two waftest JSON reports (bypass/scan/--methods sweep) "
+                          "to find regressions and fixes since a previous run — the way to "
+                          "use this tool on an ongoing basis, not just a one-off audit.")
+@click.argument("old_report", type=click.Path(exists=True, dir_okay=False))
+@click.argument("new_report", type=click.Path(exists=True, dir_okay=False))
+@click.option("--json", "json_out", default=None, help="Write the diff itself as JSON to this path.")
+@click.option("--fail-on-regression", is_flag=True,
+              help="Exit non-zero if the new report has any bypass or false-positive "
+                   "regression the old report didn't have (CI gating for ongoing use).")
+def diff_cmd(old_report, new_report, json_out, fail_on_regression):
+    import json as _json
+    from .diff import diff_reports
+
+    with open(old_report, "r", encoding="utf-8") as fh:
+        old_doc = _json.load(fh)
+    with open(new_report, "r", encoding="utf-8") as fh:
+        new_doc = _json.load(fh)
+
+    result = diff_reports(old_doc, new_doc, old_path=old_report, new_path=new_report)
+
+    t = Table(title=f"waftest diff — {old_report} -> {new_report}")
+    t.add_column("change"); t.add_column("method"); t.add_column("category")
+    t.add_column("point"); t.add_column("chain")
+    for f in result.new_findings:
+        t.add_row("[red]NEW BYPASS[/]", f.get("method", "GET"), f.get("category", ""),
+                  f.get("point", ""), f.get("chain", ""))
+    for f in result.resolved_findings:
+        t.add_row("[green]resolved[/]", f.get("method", "GET"), f.get("category", ""),
+                  f.get("point", ""), f.get("chain", ""))
+    if result.new_findings or result.resolved_findings:
+        console.print(t)
+    else:
+        console.print("[dim]No bypass-finding changes between the two reports.[/]")
+
+    console.print(
+        f"[bold]Bypass findings:[/] {result.common_count} unchanged, "
+        f"[bold red]{len(result.new_findings)} new (regression)[/], "
+        f"[bold green]{len(result.resolved_findings)} resolved[/]")
+    if result.new_false_positives or result.resolved_false_positives or result.common_fp_count:
+        console.print(
+            f"[bold]Legit-traffic false positives:[/] {result.common_fp_count} unchanged, "
+            f"[bold red]{len(result.new_false_positives)} new (regression)[/], "
+            f"[bold green]{len(result.resolved_false_positives)} resolved[/]")
+        for r in result.new_false_positives:
+            console.print(f"  [red]NEW FALSE POSITIVE[/] {r.get('method', 'GET')} {r.get('url', '')}")
+
+    if json_out:
+        with open(json_out, "w", encoding="utf-8") as fh:
+            _json.dump(result.to_dict(), fh, indent=2)
+        console.print(f"[green]Diff JSON:[/] {json_out}")
+
+    if fail_on_regression and result.has_regressions:
+        console.print("[red]--fail-on-regression: regression(s) found between the two reports.[/]")
         sys.exit(1)
 
 

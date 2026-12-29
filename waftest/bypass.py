@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from .chain_stats import DEFAULT_STATS_PATH, load_stats, rank_chains, record_success, save_stats
-from .classify import BlockSignature, Verdict, classify
+from .classify import BlockSignature, Verdict, classify, response_tag
 from .corpus import load_category
 from .http_engine import Engine, ResponseRecord, build_request
 from .mutate.chains import MutationChain, build_chains
@@ -31,6 +31,8 @@ class Finding:
     verdict: str
     body_len: int
     param: str
+    method: str = "GET"       # the HTTP method this finding was produced with (see --methods sweep)
+    tag: Optional[str] = None  # "challenge" | "rate_limited" | None — see classify.response_tag
 
     def to_dict(self) -> dict:
         d = dict(self.__dict__)
@@ -148,6 +150,7 @@ async def _handle_payload_point(
                 kind="unmutated_pass", chain="plain", sent=payload,
                 status=base_resp.status, verdict=base_verdict.value,
                 body_len=base_resp.body_len, param=param,
+                method=method, tag=response_tag(base_resp),
             ))
         return  # already a bypass; no need to mutate
 
@@ -175,6 +178,7 @@ async def _handle_payload_point(
                     kind="mutation_bypass", chain=chain.describe(), sent=sent,
                     status=resp.status, verdict="passed",
                     body_len=resp.body_len, param=param,
+                    method=method, tag=response_tag(resp),
                 ))
                 if stats is not None:
                     record_success(stats, category, chain)

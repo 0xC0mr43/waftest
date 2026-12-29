@@ -85,6 +85,37 @@ def block_confidence(resp: ResponseRecord, sig: BlockSignature) -> str:
     return "high"
 
 
+# Interstitial JS/CAPTCHA challenge pages (Cloudflare "Just a moment...",
+# Akamai Bot Manager, hCaptcha/reCAPTCHA/Turnstile, generic DDoS-protection
+# splash pages) and 429 rate-limiting. Neither is a content-inspection block
+# nor a clean pass: a tool's "PASSED" verdict on one is misleading (a real
+# browser would be forced to solve a challenge first; a scripted/bypass
+# client that gets a 200 on the *challenge page itself* never actually
+# reached the target), and lumping a 429 in with "blocked" also misleads
+# (that's capacity-based throttling, not a signature the payload tripped).
+# Surfaced as a tag on findings/legit results, not folded into Verdict, so
+# this never changes the meaning of BLOCKED/PASSED for existing reports.
+CHALLENGE_MARKERS = re.compile(
+    r"(checking your browser|cf-chl|cf_chl_opt|just a moment|attention required"
+    r"|please wait while we verify|verifying you are human|enable javascript and "
+    r"cookies|ddos protection by|hcaptcha|recaptcha|turnstile|px-captcha|"
+    r"incident has been logged)",
+    re.IGNORECASE,
+)
+
+
+def response_tag(resp: ResponseRecord) -> Optional[str]:
+    """'challenge', 'rate_limited', or None — see CHALLENGE_MARKERS above."""
+    if resp.status == 429:
+        return "rate_limited"
+    if CHALLENGE_MARKERS.search(resp.body_snippet or ""):
+        return "challenge"
+    headers = {k.lower(): v for k, v in (resp.headers or {}).items()}
+    if "cf-mitigated" in headers and "challenge" in headers.get("cf-mitigated", "").lower():
+        return "challenge"
+    return None
+
+
 def classify(resp: ResponseRecord, sig: BlockSignature) -> Verdict:
     if resp.reset:
         return Verdict.BLOCKED if sig.reset_is_block else Verdict.UNRESOLVED

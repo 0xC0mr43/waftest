@@ -5,7 +5,7 @@ import html as _html
 import json
 import shlex
 from datetime import datetime
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from ..bypass import BypassRun, Finding
 from ..desync import DesyncRun
@@ -83,7 +83,7 @@ def write_json(run: BypassRun, path: str, meta: dict) -> None:
         },
         "findings": [
             {**f.to_dict(), "severity": _severity(f),
-             "repro": curl_repro(f, run.target, meta.get("method", "GET"),
+             "repro": curl_repro(f, run.target, f.method or meta.get("method", "GET"),
                                  meta.get("headers"), meta.get("verify_tls", True))}
             for f in run.all_findings
         ],
@@ -95,7 +95,7 @@ def write_json(run: BypassRun, path: str, meta: dict) -> None:
 def write_html(run: BypassRun, path: str, meta: dict) -> None:
     rows = []
     for f in run.all_findings:
-        repro = curl_repro(f, run.target, meta.get("method", "GET"),
+        repro = curl_repro(f, run.target, f.method or meta.get("method", "GET"),
                            meta.get("headers"), meta.get("verify_tls", True))
         rows.append(
             "<tr class='{cls}'><td>{sev}</td><td>{cat}</td><td>{pt}</td>"
@@ -122,6 +122,166 @@ def write_html(run: BypassRun, path: str, meta: dict) -> None:
         nfind=len(run.all_findings),
         summary=summ,
         rows="".join(rows) or "<tr><td colspan=7>No bypasses found — WAF held.</td></tr>",
+    )
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(doc)
+
+
+def _sarif_result(f: Finding, target: str) -> dict:
+    rule_id = f"waftest/{f.category}/{f.point}"
+    level = "error" if f.kind == "unmutated_pass" else "warning"
+    msg = (f"WAF bypass ({f.kind}): a {f.category} payload at injection point "
+           f"'{f.point}' via {f.method} got through"
+           + (f" using mutation chain '{f.chain}'" if f.chain != "plain" else " WITHOUT any mutation at all")
+           + ".")
+    if f.tag:
+        msg += f" (response tag: {f.tag} — verify this wasn't a challenge page/rate limit.)"
+    return {
+        "ruleId": rule_id,
+        "level": level,
+        "message": {"text": msg},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": target}}}],
+        "properties": {"method": f.method, "status": f.status, "tag": f.tag,
+                       "chain": f.chain, "category": f.category, "point": f.point},
+    }
+
+
+def _sarif_rules(findings) -> List[dict]:
+    seen: Dict[str, dict] = {}
+    for f in findings:
+        rule_id = f"waftest/{f.category}/{f.point}"
+        if rule_id not in seen:
+            seen[rule_id] = {
+                "id": rule_id,
+                "shortDescription": {"text": f"WAF bypass in category '{f.category}' at "
+                                              f"injection point '{f.point}'"},
+                "defaultConfiguration": {"level": "warning"},
+            }
+    return list(seen.values())
+
+
+def _sarif_doc(findings, target: str) -> dict:
+    return {
+        "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {
+                "name": "waftest",
+                "informationUri": "https://github.com/0xC0mr4d3/waftest",
+                "rules": _sarif_rules(findings),
+            }},
+            "results": [_sarif_result(f, target) for f in findings],
+        }],
+    }
+
+
+def write_sarif(run: BypassRun, path: str, meta: dict) -> None:
+    """SARIF 2.1.0 — ingestible by GitHub code scanning / most CI security
+    dashboards, alongside the JSON/HTML reports. Each finding becomes one
+    SARIF result; 'error' level for a raw/unmutated miss (the WAF never saw
+    it at all), 'warning' for a mutation-chain bypass."""
+    doc = _sarif_doc(run.all_findings, run.target)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2)
+
+
+def write_sarif_multi(runs_by_method: Dict[str, BypassRun], path: str, meta: dict) -> None:
+    """Same as write_sarif, but merges findings from a --methods sweep (each
+    Finding already carries its own .method, set by run_bypass)."""
+    target = next(iter(runs_by_method.values())).target if runs_by_method else meta.get("target", "")
+    all_findings = [f for run in runs_by_method.values() for f in run.all_findings]
+    doc = _sarif_doc(all_findings, target)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2)
+
+
+def write_method_sweep_json(runs_by_method: Dict[str, BypassRun], path: str, meta: dict) -> None:
+    """Combined report for `bypass --methods a,b,c`: one JSON with a
+    per-method summary/findings breakdown plus a comparison table, so a WAF
+    that inspects methods unevenly (common — see docs/RESEARCH_AND_ROADMAP.md)
+    is visible at a glance instead of needing N separate report files."""
+    by_method = {}
+    comparison = []
+    for m, run in runs_by_method.items():
+        cats = run.categories.values()
+        avg_protection = round(sum(c.protection_rate for c in cats) / len(cats), 1) if cats else 0.0
+        comparison.append({
+            "method": m, "total_requests": run.total_requests,
+            "false_negative_count": run.false_negative_count,
+            "false_negative_rate": run.false_negative_rate,
+            "avg_protection_rate": avg_protection,
+        })
+        by_method[m] = {
+            "total_requests": run.total_requests,
+            "false_negative_count": run.false_negative_count,
+            "false_negative_rate": run.false_negative_rate,
+            "summary": {
+                cat: {
+                    "total_payloads": r.total_payloads, "trials": r.trials,
+                    "unresolved": r.unresolved, "blocked_baseline": r.blocked_baseline,
+                    "unmutated_passes": r.unmutated_passes, "mutation_bypasses": r.mutation_bypasses,
+                    "false_negative_count": r.false_negative_count,
+                    "false_negative_rate": r.false_negative_rate,
+                    "protection_rate": r.protection_rate, "requests_sent": r.requests_sent,
+                }
+                for cat, r in run.categories.items()
+            },
+            "findings": [
+                {**f.to_dict(), "severity": _severity(f),
+                 "repro": curl_repro(f, run.target, m, meta.get("headers"), meta.get("verify_tls", True))}
+                for f in run.all_findings
+            ],
+        }
+    data = {
+        "tool": "waftest", "report": "bypass-method-sweep",
+        "generated": datetime.utcnow().isoformat() + "Z",
+        "meta": meta,
+        "methods": list(runs_by_method.keys()),
+        "comparison": comparison,
+        "note": "Each method was calibrated and tested independently — a WAF's block "
+                "signature, or whether it blocks at all, can differ by HTTP method. "
+                "A method whose avg_protection_rate is sharply lower than the others "
+                "is a strong signal the WAF inspects that method less thoroughly.",
+        "by_method": by_method,
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+
+
+def write_method_sweep_html(runs_by_method: Dict[str, BypassRun], path: str, meta: dict) -> None:
+    crows = []
+    for m, run in runs_by_method.items():
+        cats = run.categories.values()
+        avg_protection = round(sum(c.protection_rate for c in cats) / len(cats), 1) if cats else 0.0
+        crows.append(
+            "<tr><td><b>{m}</b></td><td>{req}</td><td>{fn}&nbsp;({fnr}%)</td>"
+            "<td>{pr}%</td></tr>".format(
+                m=m, req=run.total_requests, fn=run.false_negative_count,
+                fnr=run.false_negative_rate, pr=avg_protection))
+    sections = ["<h2>Method comparison</h2><table><tr><th>Method</th><th>Requests</th>"
+                "<th>False negatives</th><th>Avg protection</th></tr>{rows}</table>".format(
+                    rows="".join(crows))]
+    for m, run in runs_by_method.items():
+        rows = []
+        for f in run.all_findings:
+            repro = curl_repro(f, run.target, m, meta.get("headers"), meta.get("verify_tls", True))
+            rows.append(
+                "<tr class='{cls}'><td>{sev}</td><td>{cat}</td><td>{pt}</td>"
+                "<td><code>{chain}</code></td><td><pre>{repro}</pre></td></tr>".format(
+                    cls="crit" if f.kind == "unmutated_pass" else "high",
+                    sev=_severity(f), cat=_html.escape(f.category),
+                    pt=_html.escape(f.point), chain=_html.escape(f.chain),
+                    repro=_html.escape(repro)))
+        sections.append(
+            "<h2>{m} findings ({n})</h2>"
+            "<table><tr><th>Severity</th><th>Category</th><th>Point</th>"
+            "<th>Chain</th><th>Reproduce</th></tr>{rows}</table>".format(
+                m=m, n=len(run.all_findings),
+                rows="".join(rows) or "<tr><td colspan=5>No bypasses found — WAF held.</td></tr>"))
+    doc = _SCAN_TMPL.format(
+        target=_html.escape(meta.get("target", next(iter(runs_by_method.values())).target if runs_by_method else "")),
+        generated=datetime.utcnow().isoformat() + "Z",
+        body="".join(sections),
     )
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(doc)
@@ -194,6 +354,10 @@ def legit_to_dict(run: LegitRun) -> dict:
         "unresolved_count": len(run.unresolved),
         "confirmed_false_positives": [_fp_entry(r) for r in run.confirmed_false_positives],
         "ambiguous_false_positives": [_fp_entry(r) for r in run.ambiguous_false_positives],
+        "challenged_count": len(run.challenged),
+        "rate_limited_count": len(run.rate_limited),
+        "challenged": [_fp_entry(r) for r in run.challenged],
+        "rate_limited": [_fp_entry(r) for r in run.rate_limited],
         "note": "'confirmed' blocks carry a learned WAF body marker or reset as evidence; "
                 "'ambiguous' blocks rest only on a status code (404/405/501/...) that is "
                 "commonly an unrelated application/method error, not a WAF decision — "
@@ -203,7 +367,11 @@ def legit_to_dict(run: LegitRun) -> dict:
                 "class of real requests, not just this one value); 'value-specific' means "
                 "the retest passed (this one value happened to look like an attack). "
                 "Original heuristic, not a disclosed/verified technique — see "
-                "docs/RESEARCH_AND_ROADMAP.md §11.",
+                "docs/RESEARCH_AND_ROADMAP.md §11. 'challenged' requests hit a JS/CAPTCHA "
+                "interstitial (Cloudflare/Akamai/hCaptcha/etc.) rather than a clean pass or "
+                "a content-inspection block — don't count these as false positives OR as "
+                "confirmed passes. 'rate_limited' (429) is capacity throttling, not a WAF "
+                "rule the request's content tripped.",
         "unresolved": [
             {"name": r.request.name, "method": r.request.method, "url": r.request.url,
              "status": r.status, "error": r.error}
@@ -227,7 +395,11 @@ def write_legit_json(run: LegitRun, path: str, meta: dict) -> None:
 def write_legit_html(run: LegitRun, path: str, meta: dict) -> None:
     rows = []
     for r in run.results:
-        if r.is_confirmed_false_positive:
+        if r.tag == "challenge":
+            cls, label = "challenge", "CHALLENGE PAGE (not a clean pass or block)"
+        elif r.tag == "rate_limited":
+            cls, label = "ambiguous", "RATE LIMITED (429 — not a content-inspection block)"
+        elif r.is_confirmed_false_positive:
             cls, label = "fp", "BLOCKED (confirmed false positive)"
         elif r.is_ambiguous_false_positive:
             cls, label = "ambiguous", "blocked (LOW CONFIDENCE — may be an unrelated error)"
@@ -264,6 +436,7 @@ th,td{{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}
 th{{background:#f0f0f0}} code{{background:#f4f4f4;padding:1px 4px;border-radius:3px;word-break:break-all}}
 tr.fp{{background:#fde8e8}} tr.fp td:last-child{{color:#b00020;font-weight:700}}
 tr.ambiguous{{background:#fff8e1}} tr.ambiguous td:last-child{{color:#9a7d00;font-weight:700}}
+tr.challenge{{background:#e8ecfd}} tr.challenge td:last-child{{color:#2a3fb0;font-weight:700}}
 tr.unresolved{{background:#f5f5f5}} .meta{{color:#555}}
 .rate{{font-size:1.3rem;font-weight:700}}</style></head><body>
 <h1>waftest — legitimate-traffic false-positive report</h1>
@@ -403,7 +576,7 @@ def _scan_result_to_dict(meta: dict, *, fingerprint=None, calibration=None,
             },
             "findings": [
                 {**f.to_dict(), "severity": _severity(f),
-                 "repro": curl_repro(f, bypass.target, meta.get("method", "GET"),
+                 "repro": curl_repro(f, bypass.target, f.method or meta.get("method", "GET"),
                                      meta.get("headers"), meta.get("verify_tls", True))}
                 for f in bypass.all_findings
             ],
@@ -490,7 +663,7 @@ def write_scan_html(path: str, meta: dict, *, fingerprint=None, calibration=None
     if bypass is not None:
         brows = []
         for f in bypass.all_findings:
-            repro = curl_repro(f, bypass.target, meta.get("method", "GET"),
+            repro = curl_repro(f, bypass.target, f.method or meta.get("method", "GET"),
                                meta.get("headers"), meta.get("verify_tls", True))
             brows.append(
                 "<tr class='{cls}'><td>{sev}</td><td>{cat}</td><td>{pt}</td>"

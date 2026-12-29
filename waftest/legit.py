@@ -23,7 +23,7 @@ from urllib.parse import urljoin
 
 import yaml
 
-from .classify import BlockSignature, Verdict, block_confidence, classify
+from .classify import BlockSignature, Verdict, block_confidence, classify, response_tag
 from .http_engine import Engine, ResponseRecord
 
 
@@ -52,6 +52,12 @@ class LegitResult:
     # only for confirmed false positives, where a cheap one-request retest
     # was possible (json_body or data present).
     fp_class: Optional[str] = None
+    # "challenge" | "rate_limited" | None — see classify.response_tag(). A
+    # "passed"/200 verdict on a challenge page means a scripted client got
+    # the interstitial itself, not the real endpoint; a "blocked"/429 isn't
+    # a content-inspection rule at all. Either way the plain verdict alone
+    # is misleading, so this is surfaced separately rather than folded in.
+    tag: Optional[str] = None
 
     @property
     def is_false_positive(self) -> bool:
@@ -113,6 +119,19 @@ class LegitRun:
         one recorded value happened to resemble an attack pattern; changing
         just that value might resolve it without any WAF rule change."""
         return [r for r in self.results if r.fp_class == "value-specific"]
+
+    @property
+    def challenged(self) -> List[LegitResult]:
+        """Requests that hit a JS/CAPTCHA interstitial — neither a clean
+        pass nor a content-inspection block; see classify.response_tag."""
+        return [r for r in self.results if r.tag == "challenge"]
+
+    @property
+    def rate_limited(self) -> List[LegitResult]:
+        """Requests that got a 429 — capacity throttling, not a WAF rule
+        the payload tripped; counting these as false positives would be
+        misleading."""
+        return [r for r in self.results if r.tag == "rate_limited"]
 
     @property
     def passed(self) -> List[LegitResult]:
@@ -331,7 +350,7 @@ async def run_legit(
             result = LegitResult(
                 request=req, status=resp.status, verdict=v.value,
                 body_snippet=resp.body_snippet[:200], error=resp.error,
-                confidence=confidence,
+                confidence=confidence, tag=response_tag(resp),
             )
             if result.is_confirmed_false_positive:
                 variant = _perturbed_variant(req)

@@ -1,11 +1,29 @@
 """Tests for the response classifier and request builder (no network)."""
-from waftest.classify import BlockSignature, Verdict, block_confidence, classify
+from waftest.classify import BlockSignature, Verdict, block_confidence, classify, response_tag
 from waftest.http_engine import ResponseRecord, build_request
 
 
-def _resp(status=200, body="", reset=False, error=None):
+def _resp(status=200, body="", reset=False, error=None, headers=None):
     return ResponseRecord(status=status, body_len=len(body), body_snippet=body,
-                          elapsed_ms=1.0, reset=reset, error=error)
+                          elapsed_ms=1.0, reset=reset, error=error, headers=headers or {})
+
+
+def test_response_tag_rate_limited_on_429():
+    assert response_tag(_resp(429)) == "rate_limited"
+
+
+def test_response_tag_challenge_on_cloudflare_js_challenge_body():
+    body = "Checking your browser before accessing example.com... DDoS protection by Cloudflare"
+    assert response_tag(_resp(200, body)) == "challenge"
+
+
+def test_response_tag_challenge_on_cf_mitigated_header():
+    assert response_tag(_resp(200, "", headers={"cf-mitigated": "challenge"})) == "challenge"
+
+
+def test_response_tag_none_for_ordinary_response():
+    assert response_tag(_resp(200, "ordinary content")) is None
+    assert response_tag(_resp(403, "Request blocked by WAF")) is None
 
 
 def test_block_by_status():

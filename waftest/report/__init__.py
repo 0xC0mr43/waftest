@@ -299,13 +299,19 @@ def score_to_dict(run: ScoreRun) -> dict:
         "false_positive_rate": run.false_positive_rate,
         "false_positive_count": run.false_positive_count,
         "overall": run.overall,
+        "balanced_accuracy": run.balanced_accuracy,
         "grade": run.grade,
         "total_requests": run.total_requests,
         "note": "False negative = a malicious request that got through (per-category "
                 "'passed'). False positive = a legitimate (benign-battery) request that "
                 "was wrongly blocked. Both counts/rates use ONLY resolved requests "
                 "(blocked+passed) as the denominator — unresolved (errors/timeouts/"
-                "ambiguous responses) are excluded so they never silently skew either rate.",
+                "ambiguous responses) are excluded so they never silently skew either rate. "
+                "'overall'/'balanced_accuracy' (identical values) are the mean of sensitivity "
+                "(true_positive_rate) and specificity (true_negative_rate) — Fastly's WAF "
+                "Efficacy Framework methodology, chosen specifically so an imbalanced test "
+                "set (far more attack than benign payloads, or vice versa) can't silently "
+                "skew a single headline score.",
         "categories": {
             c: {
                 "requests": s.total,

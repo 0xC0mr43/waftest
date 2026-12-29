@@ -134,8 +134,23 @@ class ScoreRun:
 
     @property
     def overall(self) -> float:
-        """Mean of detection and no-false-positive rates (GoTestWAF style)."""
+        """Mean of detection and no-false-positive rates (GoTestWAF style).
+        This is exactly 'balanced accuracy' — the mean of sensitivity
+        (true_positive_rate) and specificity (true_negative_rate) — the
+        methodology Fastly's open-source WAF Efficacy Framework uses
+        specifically to avoid an imbalanced test set (e.g. many more attack
+        payloads than benign ones, or vice versa) silently skewing a single
+        headline score. See docs/RESEARCH_AND_ROADMAP.md §15 and
+        `balanced_accuracy` below, which is this exact value under its
+        named-methodology alias."""
         return round((self.true_positive_rate + self.true_negative_rate) / 2, 1)
+
+    @property
+    def balanced_accuracy(self) -> float:
+        """Alias for `overall` under its named methodology (mean of
+        sensitivity and specificity) — see Fastly's WAF Efficacy Framework,
+        docs/RESEARCH_AND_ROADMAP.md §15."""
+        return self.overall
 
     @property
     def grade(self) -> str:

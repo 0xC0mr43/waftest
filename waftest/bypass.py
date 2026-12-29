@@ -12,11 +12,12 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
+from .adaptive import adaptive_search
 from .chain_stats import DEFAULT_STATS_PATH, load_stats, rank_chains, record_success, save_stats
 from .classify import BlockSignature, Verdict, classify, response_tag
 from .corpus import load_category
 from .http_engine import Engine, ResponseRecord, build_request
-from .mutate.chains import MutationChain, build_chains
+from .mutate.chains import MutationChain, _transforms_for, build_chains
 
 
 @dataclass
@@ -131,7 +132,7 @@ async def _probe_point(
 async def _handle_payload_point(
     engine, client, method, url, payload, point, param, base_headers, sig,
     category, chains, first_only, counter, result: CategoryResult, lock: asyncio.Lock,
-    stats: Optional[Dict[str, Dict[str, int]]] = None,
+    stats: Optional[Dict[str, Dict[str, int]]] = None, adaptive_budget: int = 0,
 ):
     # 1. Baseline: does the WAF block this payload raw at this point?
     base_resp = await _probe_point(
@@ -163,6 +164,7 @@ async def _handle_payload_point(
         result.blocked_baseline += 1
 
     # 2. Blocked raw -> try mutation chains.
+    found_bypass = False
     for chain in chains:
         if chain.transforms == () and chain.encoder == "plain":
             continue  # identical to baseline we already sent
@@ -171,6 +173,7 @@ async def _handle_payload_point(
         resp = await engine.send(client, **req)
         counter.inc()
         if classify(resp, sig) == Verdict.PASSED:
+            found_bypass = True
             async with lock:
                 result.mutation_bypasses += 1
                 result.findings.append(Finding(
@@ -184,6 +187,34 @@ async def _handle_payload_point(
                     record_success(stats, category, chain)
             if first_only:
                 return
+
+    if found_bypass:
+        return  # --all-chains found at least one; adaptive search would be redundant
+
+    # 3. The systematic chain battery found nothing -> optionally fall back
+    # to a bounded, budget-capped adaptive/genetic local search (--adaptive-
+    # budget). See adaptive.py: inspired by, but NOT a reimplementation of,
+    # WAFUzz/Ouroboros/WAFBooster's published search-driven approaches —
+    # docs/RESEARCH_AND_ROADMAP.md §15.
+    if adaptive_budget > 0:
+        tnames = _transforms_for(category)
+        outcome = await adaptive_search(
+            engine, client, method, url, payload, point, param, base_headers, sig,
+            tnames, budget=adaptive_budget,
+        )
+        counter.n += outcome.requests_used if outcome else 0
+        if outcome and outcome.found:
+            async with lock:
+                result.mutation_bypasses += 1
+                result.findings.append(Finding(
+                    category=category, payload=payload, point=point,
+                    kind="mutation_bypass", chain=f"adaptive:{outcome.chain.describe()}",
+                    sent=outcome.sent, status=outcome.resp.status, verdict="passed",
+                    body_len=outcome.resp.body_len, param=param,
+                    method=method, tag=response_tag(outcome.resp),
+                ))
+                if stats is not None:
+                    record_success(stats, category, outcome.chain)
 
 
 async def run_bypass(
@@ -206,6 +237,7 @@ async def run_bypass(
     learn: bool = True,
     stats_path: str = DEFAULT_STATS_PATH,
     extra_transforms: Optional[List[str]] = None,
+    adaptive_budget: int = 0,
 ) -> BypassRun:
     points = points or ["query", "body_json"]
     run = BypassRun(target=target, signature_summary=sig.to_dict())
@@ -236,7 +268,7 @@ async def run_bypass(
                     tasks.append(_handle_payload_point(
                         engine, client, method, url(target), payload, point, param,
                         base_headers, sig, category, chains, first_only, counter,
-                        result, lock, stats,
+                        result, lock, stats, adaptive_budget,
                     ))
             await asyncio.gather(*tasks)
 

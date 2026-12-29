@@ -242,6 +242,7 @@ waftest bypass --target http://127.0.0.1:8080/search --authorize --limit 10
 | `--authorize` | Acknowledge authorization (skips the prompt). |
 | `--methods` | Comma list of HTTP methods to sweep in one run (see below). |
 | `--sarif` | Write findings as SARIF 2.1.0 (GitHub code scanning / CI dashboards). |
+| `--adaptive-budget` | Extra per-payload requests for a bounded genetic-search fallback (see below). |
 
 ## Testing method-wise: does the WAF inspect every verb equally?
 
@@ -293,6 +294,36 @@ waftest diff before.json after.json --fail-on-regression
 
 `--fail-on-regression` exits non-zero on any new bypass or false positive —
 drop it into CI right after a WAF config or app deploy.
+
+## Beyond a static payload corpus: bounded adaptive search (`--adaptive-budget`)
+
+2025-2026 academic research (WAFUzz, Ouroboros, WAFBooster — peer-reviewed,
+full citations in [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md)
+§15) consistently finds search-driven/adaptive payload mutation discovers far
+more real WAF bypasses than a fixed payload/transform corpus (one head-to-head
+benchmark: 84% bypass rate vs. 22-24% for legacy mutation tools, same target
+WAF). Those papers train a shadow ML model or an RL policy against the target
+first — this tool deliberately doesn't (that needs real training data and
+means a lot more request volume against someone's live infrastructure).
+
+`--adaptive-budget N` on `bypass` is a much smaller, honest analogue: when the
+systematic chain battery already fails to bypass a payload, spend up to N
+*extra* requests on a bounded genetic-algorithm-style local search — a tiny
+population of transform/encoder combinations, bred across a few generations,
+guided by how far a still-blocked response's body length deviates from the
+learned block-page baseline (a free signal `calibrate` already captures) as a
+continuous proxy in place of a trained model:
+
+```bash
+waftest bypass --target https://api.example.com --param q --authorize \
+    --category sqli,xss --limit 10 --adaptive-budget 40
+```
+
+0 (the default) disables it entirely — it costs real extra requests, so start
+small (20-40) and pair with `--limit` on a first try. A bypass found this way
+is reported identically to any other finding, with its chain described as
+`adaptive:<transforms> -> <encoder>` so it's clear in the report which search
+path found it.
 
 ## Testing APIs (REST / GraphQL / SOAP)
 
@@ -645,6 +676,16 @@ distorts the false-positive/false-negative counts.
       findings and `legit` results are tagged `"challenge"` (Cloudflare/
       Akamai/hCaptcha/Turnstile interstitials) or `"rate_limited"` (429) so
       neither silently distorts false-positive/false-negative counts.
+- [x] **Bounded adaptive/genetic-algorithm-style mutation search**
+      (`--adaptive-budget` on `bypass`) — a request-budget-capped local
+      search fallback inspired by (not a reimplementation of) 2025-2026
+      search-driven WAF-evasion research (WAFUzz, Ouroboros, WAFBooster —
+      §15.2), live-verified to find real bypasses the systematic battery
+      missed.
+- [x] **Balanced accuracy, named explicitly** (`ScoreRun.balanced_accuracy`):
+      `score`'s existing `overall` metric was already mathematically
+      identical to Fastly's WAF Efficacy Framework's balanced-accuracy
+      methodology — now labeled and documented as such — §15.3.
 - [ ] Origin-IP-exposure check (`waftest origin-check`, passive-OSINT-only,
       its own consent gate) — researched, design sketched, not yet built
       (§6.2 — deliberately deferred: different trust model than the rest of

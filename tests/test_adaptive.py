@@ -1,0 +1,111 @@
+"""Tests for the bounded genetic-algorithm-style adaptive search (adaptive.py).
+
+No real network: a fake Engine whose `send()` classifies the literal wire
+value exactly like examples/mock_waf_server.py does (block on a literal
+substring) — a naive-but-real integration, not a model of what pass/fail
+"should" be."""
+import asyncio
+
+import pytest
+
+from waftest.adaptive import AdaptiveResult, _crossover, _mutate_chain, adaptive_search
+from waftest.classify import BlockSignature
+from waftest.http_engine import ResponseRecord
+from waftest.mutate.chains import MutationChain
+
+
+class _FakeEngine:
+    """Blocks any request whose X-WAF-Test header still contains the raw
+    '<script' substring; everything else passes. Mirrors the mock server's
+    naive literal-substring WAF so a chain that actually obfuscates the
+    trigger (e.g. case_random/comment_split) can genuinely "pass"."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def send(self, client, **req):
+        self.calls += 1
+        value = req["headers"]["X-WAF-Test"]
+        blocked = "<script" in value
+        status = 403 if blocked else 200
+        return ResponseRecord(status=status, body_len=10 if blocked else 500,
+                              body_snippet="blocked" if blocked else "ok", elapsed_ms=1.0)
+
+
+def _sig():
+    return BlockSignature(baseline_len=10)
+
+
+def test_adaptive_search_finds_a_real_bypass_when_one_exists():
+    engine = _FakeEngine()
+    sig = _sig()
+    tnames = ["xss_case_tags", "xss_comment_split", "case_random"]
+    outcome = asyncio.run(adaptive_search(
+        engine, client=None, method="GET", url="http://t/x",
+        payload="<script>alert(1)</script>", point="header", param="q",
+        base_headers={}, sig=sig, tnames=tnames,
+        budget=60, population_size=6, generations=8, seed=1,
+    ))
+    assert outcome is not None
+    assert outcome.found is True
+    assert "<script" not in outcome.sent
+    assert outcome.requests_used <= 60
+    assert engine.calls == outcome.requests_used
+
+
+def test_adaptive_search_respects_request_budget_when_no_bypass_possible():
+    class _AlwaysBlockEngine:
+        def __init__(self):
+            self.calls = 0
+
+        async def send(self, client, **req):
+            self.calls += 1
+            return ResponseRecord(status=403, body_len=10, body_snippet="blocked", elapsed_ms=1.0)
+
+    engine = _AlwaysBlockEngine()
+    outcome = asyncio.run(adaptive_search(
+        engine, client=None, method="GET", url="http://t/x",
+        payload="<script>alert(1)</script>", point="header", param="q",
+        base_headers={}, sig=_sig(), tnames=["xss_case_tags", "case_random"],
+        budget=10, population_size=4, generations=10, seed=2,
+    ))
+    assert outcome is not None
+    assert outcome.found is False
+    assert outcome.requests_used <= 10
+    assert engine.calls <= 10
+
+
+def test_adaptive_search_returns_none_with_zero_budget():
+    outcome = asyncio.run(adaptive_search(
+        _FakeEngine(), client=None, method="GET", url="http://t/x",
+        payload="<script>", point="header", param="q", base_headers={},
+        sig=_sig(), tnames=["xss_case_tags"], budget=0,
+    ))
+    assert outcome is None
+
+
+def test_adaptive_search_returns_none_with_no_transforms():
+    outcome = asyncio.run(adaptive_search(
+        _FakeEngine(), client=None, method="GET", url="http://t/x",
+        payload="<script>", point="header", param="q", base_headers={},
+        sig=_sig(), tnames=[], budget=20,
+    ))
+    assert outcome is None
+
+
+def test_crossover_combines_parent_transforms():
+    a = MutationChain(transforms=("t1", "t2"), encoder="plain")
+    b = MutationChain(transforms=("t3",), encoder="url")
+    import random
+    rng = random.Random(0)
+    child = _crossover(a, b, rng, max_transforms=3)
+    assert set(child.transforms) <= {"t1", "t2", "t3"}
+    assert child.encoder in ("plain", "url")
+
+
+def test_mutate_chain_changes_something():
+    import random
+    chain = MutationChain(transforms=("t1",), encoder="plain")
+    rng = random.Random(0)
+    mutated = [_mutate_chain(chain, ["t1", "t2", "t3"], ["plain", "url"], rng) for _ in range(10)]
+    assert any(m != chain for m in mutated)

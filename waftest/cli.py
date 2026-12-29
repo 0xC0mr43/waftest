@@ -296,11 +296,21 @@ def _print_calibration(cal) -> None:
                    "internal (a documented, widespread misconfiguration class — see "
                    "docs/RESEARCH_AND_ROADMAP.md). Run once with and once without this "
                    "flag and diff the results.")
+@click.option("--adaptive-budget", default=0, type=int,
+              help="Per payload/point, if the systematic chain battery finds no bypass, "
+                   "spend up to this many EXTRA requests on a bounded genetic-algorithm-"
+                   "style local search over transform/encoder combinations (0 = off, the "
+                   "default). Inspired by 2025-2026 search-driven WAF-evasion research "
+                   "(WAFUzz/Ouroboros/WAFBooster — see docs/RESEARCH_AND_ROADMAP.md §15) "
+                   "which consistently finds more bypasses than a static corpus; this is "
+                   "a much smaller budget-capped analogue, not a reimplementation of any "
+                   "of those papers' ML/RL methods. Costs real extra requests — start "
+                   "small (e.g. 20-40) and combine with --limit on a first try.")
 def bypass_cmd(target, method, methods, categories, points, api, bot, param, headers, depth, encoders_opt,
                max_chains, limit, all_chains, max_requests, workers, rate_delay, timeout,
                retries, insecure, proxy, block_status, block_regex, no_calibrate,
                json_out, html_out, sarif_out, authorize, fail_on_bypass, learn, stats_file, oversize,
-               spoof_internal_ip):
+               spoof_internal_ip, adaptive_budget):
     from .bypass import run_bypass  # local import keeps 'list' fast
     from . import report as report_mod
 
@@ -359,6 +369,7 @@ def bypass_cmd(target, method, methods, categories, points, api, bot, param, hea
                 first_only=not all_chains, max_requests=max_requests, progress_cb=progress,
                 learn=learn, stats_path=stats_file,
                 extra_transforms=OVERSIZE_TRANSFORMS if oversize else None,
+                adaptive_budget=adaptive_budget,
             ))
         _print_summary(run)
         runs_by_method[m] = run

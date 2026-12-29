@@ -913,6 +913,13 @@ finding), that is stated rather than presented as settled fact.
 - Wang, Chen, Jiang, Guo, Liu, Zhang, Duan — *Break the Wall from Bottom: Automated Discovery of Protocol-Level Evasion Vulnerabilities in Web Application Firewalls* (IEEE S&P 2024, DOI 10.1109/SP54263.2024.00129) — paper PDF: [eki.im/assets/paper/wafmanis-paper.pdf](https://eki.im/assets/paper/wafmanis-paper.pdf); tool: [github.com/EkiXu/WAFManis](https://github.com/EkiXu/WAFManis); CVE-2023-38199 (ModSecurity/CRS)
 - Akhavani et al. — *WAFFLED: Exploiting Parsing Discrepancies to Bypass Web Application Firewalls* (ACSAC 2025) — [arXiv:2503.10846](https://arxiv.org/html/2503.10846v1); tool: [github.com/sa-akhavani/waffled](https://github.com/sa-akhavani/waffled)
 - Cloudflare — [WAF Managed Ruleset changelog, 2026-10-06](https://developers.cloudflare.com/changelog/post/2026-10-06-waf-release/) (CVE-2026-94127 / F5 BIG-IP APM)
+- NVD/Cloudflare — [CVE-2026-2833](https://nvd.nist.gov/vuln/detail/CVE-2026-2833); [Pingora OSS smuggling vulnerabilities](https://blog.cloudflare.com/pingora-oss-smuggling-vulnerabilities) (Upgrade-header desync, fixed pingora-core 0.8.0; the "add a dedicated test case" recommendation was adversarially refuted — see §15.1)
+- Zhang et al. — *WAFBooster: Automatic Boosting of WAF Security Against Mutated Malicious Payloads* (IEEE TDSC 2025, DOI 10.1109/TDSC.2024.3429271) — [arXiv:2501.14008](https://arxiv.org/html/2501.14008)
+- Demetrio et al. (pralab) — *ModSec-AdvLearn* (IEEE TIFS 2025, DOI 10.1109/TIFS.2025.3583234) — [arXiv:2308.04964](https://arxiv.org/pdf/2308.04964); code: [github.com/pralab/modsec-advlearn](https://github.com/pralab/modsec-advlearn)
+- Mao et al. — *WAFUzz* (PMLR 2025) — [proceedings.mlr.press/v278/mao25a.html](https://proceedings.mlr.press/v278/mao25a.html)
+- *Ouroboros: Genetic-Algorithm and Reinforcement-Learning-Guided WAF Evasion* (Future Internet 2026, DOI 10.3390/fi18030167) — [mdpi.com/1999-5903/18/3/167](https://www.mdpi.com/1999-5903/18/3/167)
+- *WAPP: Safely Learning Positive-Security WAF Policies from Live Traffic* — [arXiv:2609.06840](https://arxiv.org/pdf/2609.06840)
+- Fastly — [The WAF Efficacy Framework: Measuring the Effectiveness of Your WAF](https://www.fastly.com/blog/the-waf-efficacy-framework-measuring-the-effectiveness-of-your-waf); tool: [github.com/fastly/wafefficacy](https://github.com/fastly/wafefficacy)
 
 ---
 
@@ -998,3 +1005,122 @@ validated as well-formed SARIF 2.1.0 with the expected `ruleId`/`level`/
 introduced new finding (an extra category between two runs) as a regression,
 exiting non-zero under `--fail-on-regression`. Packaging verified clean
 (`python -m build --wheel`), `diff.py` confirmed bundled in the wheel.
+
+---
+
+## 15. Final deep-research pass: adaptive search and balanced accuracy — 2026-12-29 (ninth pass)
+
+The user ran `/deep-research` one more time, explicitly asking for advanced
+bypass technique and false-positive/false-negative measurement research
+"from all sources... even from research papers," then to implement any gap
+found. This run's synthesis step worked correctly (unlike the seventh pass's
+broken synthesis — see §12), producing 8 verified findings plus 5 explicitly
+refuted candidate recommendations, which matters as much as the confirmed
+findings: not every plausible-sounding idea from the source material
+survived adversarial verification, and the refuted ones are listed below
+specifically so a future pass doesn't re-propose them as if they were new.
+
+**15.1 Confirmed findings and what each did/didn't lead to:**
+
+- **CVE-2026-2833** (Cloudflare Pingora proxy, CVSS 9.3): an Upgrade-header
+  HTTP request-smuggling flaw — the proxy forwards bytes to the backend
+  before a protocol-switch is actually accepted, letting them be read as a
+  separate request (fixed in pingora-core 0.8.0). The CVE itself was
+  confirmed 3-0. The specific follow-on recommendation — that this warrants
+  a *dedicated* new Upgrade-header desync test case in a WAF-testing tool,
+  distinct from the existing CL.TE/TE.CL/TE.TE coverage — was **refuted
+  1-2** by adversarial verification. **Not implemented**, per that refutal;
+  narrow applicability (Pingora-based proxies specifically) is the likely
+  reason it didn't hold up as a generalizable technique.
+- **WAFBooster** (arXiv:2501.14008, IEEE TDSC 2025, DOI
+  10.1109/TDSC.2024.3429271), **ModSec-AdvLearn** (arXiv:2308.04964, IEEE
+  TIFS 2025, DOI 10.1109/TIFS.2025.3583234), **WAFUzz** (PMLR 2025,
+  proceedings.mlr.press/v278/mao25a.html), and **Ouroboros** (*Future
+  Internet* 2026, DOI 10.3390/fi18030167) — four peer-reviewed papers, all
+  confirmed 3-0 or 2-1, that report search-driven/adaptive payload mutation
+  (shadow-model-guided generation, MCTS-guided grammar fuzzing, and
+  genetic-algorithm + DQN/PPO reinforcement learning respectively) finding
+  *substantially* more real-WAF bypasses than static payload/mutation
+  corpora: WAFBooster's auto-generated payloads reached an 84% bypass rate
+  against ModSecurity vs. WAF-A-MoLE's 24% and SQLMap tamper scripts' 22%
+  on the SAME target; WAFUzz and Ouroboros report similarly large margins
+  over legacy tools. **This is the single highest-value architectural
+  finding of this pass** — see §15.2 for what was implemented.
+- **WAPP** (arXiv:2609.06840) — a framework for *safely* learning
+  positive-security (allowlist) policies from live traffic, confirmed 3-0,
+  with a sharp caution: naive/unfiltered live-traffic learning degraded
+  measurably at just 0.2% poisoned traffic and broke down entirely at 0.5%
+  on a real Coraza/OWASP CRS stack. **Not implemented** — waftest has no
+  "auto-learn a legit-traffic baseline" feature today (its false-positive
+  check, `legit`, replays a user-SUPPLIED corpus, never learns one), so
+  there's nothing to retrofit this onto. Recorded here as a hard constraint
+  for if that feature is ever proposed: it would need WAPP-style trust-
+  filtering/poisoning-resistance from day one, not naive statistical
+  learning over whatever traffic shows up.
+- **Fastly's open-source WAF Efficacy Framework**
+  (fastly.com/blog/the-waf-efficacy-framework..., github.com/fastly/wafefficacy)
+  — confirmed 3-0: scores a WAF via **balanced accuracy** (mean of
+  sensitivity and specificity) specifically because an imbalanced test set
+  can collapse a naive overall score; and tests every payload across every
+  request position (URL/body/cookies/headers) AND every encoding, not one
+  canonical payload per vulnerability class. **Already implemented
+  architecturally** — see §15.3.
+- **WAFManis** ("Break the Wall from Bottom," already implemented per §12)
+  was re-confirmed as a source but contributes nothing new this pass.
+
+**Five candidate claims did NOT survive verification and must not be
+treated as validated** (listed explicitly so they aren't re-proposed): the
+Upgrade-header dedicated-test-case recommendation above (1-2); two
+"mutation analysis is the gold standard for fuzzer/detector quality, and a
+WAF rule 'covering' a pattern is directly analogous to code coverage"
+claims from a USENIX Security 2023 fuzzing paper (1-2 each); that same
+paper's "report a confidence-interval margin of error, not a bare
+percentage" recommendation for false-negative dashboards (0-3); and
+Ouroboros's own proposed FA2RNN continuous-confidence-feedback neural
+enhancement (0-3).
+
+**15.2 Bounded adaptive/genetic-algorithm-style mutation search
+(`--adaptive-budget` on `bypass`).** The new `waftest/adaptive.py` module:
+after the systematic chain battery already fails to bypass a payload at a
+given injection point, and only if `--adaptive-budget N` (N>0) is passed,
+spend up to N *extra* requests on a small, request-budget-capped local
+search — population of ~6 `MutationChain`s, a few generations of
+crossover/mutation over the category's relevant transforms + full encoder
+set, selection biased by a continuous fitness proxy (how far a still-
+blocked response's body length deviates from the learned block-page
+baseline, `BlockSignature.baseline_len` — already captured by `calibrate`,
+reused here instead of adding anything new to learn it) rather than the
+binary blocked/passed signal alone.
+
+This is **explicitly not a reimplementation** of WAFUzz/Ouroboros/
+WAFBooster's published methods — none of those run here, no model is
+trained, and no claim is made that this reproduces their reported bypass
+rates. `chain_stats.py`'s own pre-existing docstring already explains why
+waftest avoids a true unbounded GA against a live black-box WAF (unbounded
+request volume against someone's real infrastructure); this pass's addition
+honors that constraint by making the search strictly budget-capped and
+opt-in (default `--adaptive-budget 0`, i.e. off) rather than relaxing it.
+Live-verified against `examples/mock_waf_server.py`: with `--depth 0
+--encoders plain` (deliberately disabling the systematic battery entirely —
+depth 0 + a single plain encoder produces only the already-sent baseline
+chain, which is skipped as a duplicate), both test XSS payloads were
+blocked raw, and `--adaptive-budget 40` found real bypasses
+(`adaptive:space_to_tab -> unicode_js`, `adaptive:url_double`) in 2 extra
+requests each — well under budget. Tests in `tests/test_adaptive.py` (6)
+use a fake engine that blocks on the same literal-substring rule as the
+mock server, confirming the search both finds a real bypass when one exists
+and correctly respects the request budget when none does.
+
+**15.3 Balanced accuracy, named explicitly (`ScoreRun.balanced_accuracy`).**
+`score.py`'s existing `overall` property (`mean(true_positive_rate,
+true_negative_rate)`) was *already* mathematically identical to Fastly's
+balanced-accuracy formula — it just wasn't labeled that way anywhere. Added
+`balanced_accuracy` as an explicit alias property plus a note in
+`score_to_dict`'s JSON output and this doc, so the methodology is named and
+citable rather than silently matching it by coincidence. No behavior change;
+every existing `overall`/`grade` consumer is unaffected. One test added
+(`test_score.py`) asserting the alias.
+
+Full test suite: 180 passing (up from 174 at the end of the eighth pass):
+`tests/test_adaptive.py` (6, new) + 1 new assertion in `test_score.py`.
+Packaging verified clean, `adaptive.py` confirmed bundled in the wheel.

@@ -66,6 +66,7 @@ def test_overall_is_mean_of_rates():
     assert run.true_negative_rate == 100.0
     assert run.overall == 95.0
     assert run.grade == "A"
+    assert run.balanced_accuracy == run.overall  # named-methodology alias (Fastly WAF Efficacy Framework)
 
 
 def test_run_level_false_negative_and_false_positive_aggregates():

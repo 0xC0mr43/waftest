@@ -117,8 +117,6 @@ def build_request(
         inject = urlencode({param: payload})
         new_q = f"{q}&{inject}" if q else inject
         url = urlunsplit((parts.scheme, parts.netloc, parts.path, new_q, parts.fragment))
-        if method == "GET" and base_headers is None:
-            method = "GET"
     elif point == "body_form":
         method = "POST" if method == "GET" else method
         data = {param: payload}

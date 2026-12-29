@@ -96,6 +96,7 @@ class AdaptiveResult:
     requests_used: int
     found: bool  # True only if this chain actually bypassed the WAF
     url: str = ""  # the exact request URL this candidate was sent to
+    method: str = "GET"  # the ACTUAL method sent (build_request can upgrade GET->POST)
 
 
 async def adaptive_search(
@@ -129,27 +130,27 @@ async def adaptive_search(
         sent = chain.apply(payload)
         req = build_request(method, url, sent, point, param, base_headers)
         resp = await engine.send(client, **req)
-        return sent, resp, req["url"]
+        return sent, resp, req["url"], req["method"]
 
     population = [_random_chain(tnames, encoders, rng) for _ in range(population_size)]
     used = 0
-    ranked: List[Tuple[float, MutationChain, str, ResponseRecord, str]] = []
+    ranked: List[Tuple[float, MutationChain, str, ResponseRecord, str, str]] = []
 
     for _gen in range(generations):
         scored = []
         for chain in population:
             if used >= budget:
                 break
-            sent, resp, req_url = await probe(chain)
+            sent, resp, req_url, req_method = await probe(chain)
             used += 1
             if classify(resp, sig) == Verdict.PASSED:
                 return AdaptiveResult(chain=chain, sent=sent, resp=resp, requests_used=used,
-                                      found=True, url=req_url)
-            scored.append((_fitness(resp, sig), chain, sent, resp, req_url))
+                                      found=True, url=req_url, method=req_method)
+            scored.append((_fitness(resp, sig), chain, sent, resp, req_url, req_method))
         ranked = sorted(scored + ranked, key=lambda t: t[0], reverse=True)[:population_size]
         if used >= budget or not ranked:
             break
-        parents = [c for _, c, _, _, _ in ranked]
+        parents = [c for _, c, _, _, _, _ in ranked]
         next_gen = list(parents[: max(1, population_size // 3)])  # elitism
         while len(next_gen) < population_size:
             a, b = rng.choice(parents), rng.choice(parents)
@@ -160,7 +161,7 @@ async def adaptive_search(
         population = next_gen
 
     if ranked:
-        _, chain, sent, resp, req_url = ranked[0]
+        _, chain, sent, resp, req_url, req_method = ranked[0]
         return AdaptiveResult(chain=chain, sent=sent, resp=resp, requests_used=used,
-                              found=False, url=req_url)
+                              found=False, url=req_url, method=req_method)
     return None

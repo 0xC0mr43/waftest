@@ -609,6 +609,37 @@ distorts the false-positive/false-negative counts.
   destructive commands or real exfiltration.
 - Use `--rate-delay` against production to avoid tripping rate limits / alarms.
 
+### Before the first run against a real production application
+
+Practical sequencing, not a cited research methodology (see
+`docs/RESEARCH_AND_ROADMAP.md` §18 for why: a dedicated search for a
+WAF-testing-specific blast-radius/rollback checklist came back with only
+one generic, non-WAF-specific confirmed item — a documented-and-tested
+rollback plan per AWS Well-Architected OPS06-BP01):
+
+1. **Get written authorization** naming the target, the time window, and
+   who to contact if something looks wrong — `--authorize` only
+   acknowledges this, it doesn't obtain it.
+2. **Start read-only.** `fingerprint` and `calibrate` only send a handful
+   of requests and don't need `--authorize`; run them first to confirm
+   you're pointed at the right target and the WAF responds as expected
+   before running anything that searches for bypasses at scale.
+3. **Throttle and cap the first run**: `--workers 2-4`, `--rate-delay
+   0.5-1.0`, and `--limit 5-10` (or `--category` scoped to 2-3 categories)
+   — confirm the report looks sane before a full, unthrottled sweep.
+4. **Tell whoever owns the WAF/CDN dashboard** you're about to run this,
+   so a spike in blocked/alerted traffic from one source IP doesn't get
+   mistaken for a real incident.
+5. **Have a rollback/stop plan**, tested, not just written: know how to
+   stop the run (Ctrl-C is safe — `waftest` makes no state-changing
+   requests, so there's nothing to "roll back" server-side) and who to
+   call if the target's WAF starts rate-limiting or blocking your other
+   legitimate traffic.
+6. **Run `legit` with your own real traffic early**, not last — it's the
+   authoritative false-positive check, and finding out the WAF is already
+   misbehaving on real traffic *before* you add bypass-testing load to
+   the picture avoids misattributing an existing problem to this tool.
+
 ## Roadmap
 
 - [x] `score` command: GoTestWAF-style true-positive / false-positive efficacy
@@ -699,17 +730,44 @@ distorts the false-positive/false-negative counts.
       JSON, HTML and SARIF output, plus a new Executive Summary and
       false-negative/false-positive evidence tables in `scan`'s HTML
       report — §16.
+- [x] **Pre-production correctness audit**: `Finding.method` now reports
+      the method actually sent, not the pre-upgrade value (18 injection
+      points silently upgrade GET→POST); `confirmed_false_positives`
+      (not the unfiltered, ambiguous-inclusive count) now used
+      consistently everywhere a false-positive count or `--fail-on-block`
+      gate is shown; `calibrate()`'s `reset_is_block` dead-code bug fixed
+      — see §17.
 - [ ] Origin-IP-exposure check (`waftest origin-check`, passive-OSINT-only,
       its own consent gate) — researched, design sketched, not yet built
       (§6.2 — deliberately deferred: different trust model than the rest of
       the tool).
-- [ ] TLS/JA3-JA4 fingerprint impersonation for `--bot` testing (`curl_cffi`;
-      see §3.2 of the research doc).
+- [ ] TLS/JA3-JA4 fingerprint impersonation for `--bot` testing (`curl_cffi`
+      or a uTLS-based library) — reconfirmed with a fresh 2026 primary
+      source showing WAF-side JA4 fingerprinting resists simple UA/IP
+      rotation; see §18.6.
 - [ ] Latency/timing-based DoS-amplification signal (GraphQL complexity, §3.3).
 - [ ] Raw-request / multipart / XML body placeholders.
 - [ ] HAR file import for `legit` (alongside Postman, OpenAPI, and Excel).
 - [ ] HTTP/2-native desync (H2.CL/H2.TE) — requires an HTTP/2 frame-level
-      client; researched but deliberately deferred — see §9.6.
+      client; researched but deliberately deferred — see §9.6 and §18.1
+      (fresh 2026 sourcing, real-world confirmed cases).
+- [ ] HTTP/3 (QUIC) desync — newly identified gap, needs a QUIC-capable
+      client library (e.g. `aioquic`); see §18.2.
+- [ ] Multipart `filename=`/`filename*=` dual Content-Disposition trick
+      and CRLF-in-field-value smuggling — newly identified, cheapest of
+      the new protocol-level gaps (a new multipart mutation, no new
+      protocol layer); see §18.3.
+- [ ] HTTP Parameter Pollution + server-side comma-join reassembly
+      (ASP.NET-style) — newly identified; see §18.5.
+- [ ] WebSocket-passthrough bypass via client-controlled `Connection`/
+      `Upgrade` headers on a non-WebSocket request — newly identified,
+      cheap to add as a new mutation; see §18.7.
+- [ ] GraphQL alias-batching / introspection-derived evasion-query
+      crafting beyond the existing static GraphQL corpus — open research
+      question, no verified 2025-2026 technique found yet; see §18
+      open questions.
+- [ ] gRPC post-upgrade WAF-inspection blind spots — open research
+      question, unresearched; see §18 open questions.
 
 ## License
 

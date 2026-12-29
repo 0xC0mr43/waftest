@@ -127,7 +127,7 @@ async def calibrate(
     sig = BlockSignature(
         block_status=block_status or {403, 406, 429, 501, 503},
         block_regex=learned_marker,
-        reset_is_block=reset_seen or True,
+        reset_is_block=reset_seen,
         baseline_len=baseline_len,
     )
     # Ensure benign statuses are treated as pass.

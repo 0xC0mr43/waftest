@@ -167,6 +167,9 @@ def list_cmd() -> None:
     console.print(f"[bold]Encoders[/] ({len(ENCODERS)}): " + ", ".join(ENCODERS))
     console.print(f"[bold]Transforms[/] ({len(TRANSFORMS)}): " + ", ".join(TRANSFORMS))
     console.print(f"[bold]Injection points[/]: " + ", ".join(INJECTION_POINTS))
+    console.print("[dim]Note: 'header_method_override' always sends a literal GET and claims "
+                  "the real verb via X-HTTP-Method-Override/X-Method-Override instead -- "
+                  "--method is ignored for this one point by design.[/]")
 
 
 # ---------------------------------------------------------------------------
@@ -534,8 +537,9 @@ def legit_cmd(file_path, target, headers, workers, timeout, insecure, proxy,
         report_mod.write_legit_html(run, html_out, meta)
         console.print(f"[green]HTML report:[/] {html_out}")
 
-    if fail_on_block and run.false_positives:
-        console.print(f"[red]--fail-on-block: {len(run.false_positives)} legitimate request(s) blocked.[/]")
+    if fail_on_block and run.confirmed_false_positives:
+        console.print(f"[red]--fail-on-block: {len(run.confirmed_false_positives)} confirmed false "
+                      f"positive(s) (real WAF blocks, not ambiguous app/transport errors).[/]")
         sys.exit(1)
 
 
@@ -900,7 +904,11 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
             console.print(f"[green]HTML reports:[/] {base}.<target-name>{ext or '.html'}")
         worst = min(results, key=lambda tr: tr[1]["score_run"].overall)
         nfind_total = sum(len(r["bypass_run"].all_findings) for _, r in results)
-        nfp_total = sum(len(r["legit_run"].false_positives) if r["legit_run"] else 0 for _, r in results)
+        # confirmed_false_positives only (not the unfiltered .false_positives, which also
+        # includes low-confidence/ambiguous blocks) -- matches the per-target table above
+        # and legit_cmd's own headline count, so the same run can't report two different
+        # "false positive" numbers depending on which code path printed it.
+        nfp_total = sum(len(r["legit_run"].confirmed_false_positives) if r["legit_run"] else 0 for _, r in results)
         console.rule("[bold]Scan complete (all targets)")
         console.print(f"Weakest target: [bold]{worst[0].name}[/] "
                       f"(grade {worst[1]['score_run'].grade}) · "
@@ -928,7 +936,7 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
         console.print(f"[green]SARIF report:[/] {sarif_out}")
 
     nfind = len(bypass_run.all_findings)
-    nfp = len(legit_run.false_positives) if legit_run else 0
+    nfp = len(legit_run.confirmed_false_positives) if legit_run else 0
     console.rule("[bold]Scan complete")
     console.print(f"WAF grade [bold]{score_run.grade}[/] ({score_run.overall}%) · "
                   f"{nfind} bypass finding(s) · "

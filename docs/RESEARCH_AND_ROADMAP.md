@@ -1174,3 +1174,244 @@ HTML outputs for the same run all show the identical per-finding URL (e.g.
 x2 incl. one full `run_bypass` end-to-end integration test with a fake
 engine asserting `Finding.url` is non-blank and correctly formed). Full
 suite: 184 passing (up from 180).
+
+---
+
+## 17. Final pre-production correctness audit — 2026-12-29
+
+Before running waftest against a real application for the first time, the
+user asked for a full code review. Self-review of the §16 URL work
+surfaced one more instance of the exact same bug class, and a dedicated
+read-only code-audit agent then swept the rest of the codebase for the
+same class of bug plus general correctness issues. Every fix below changed
+*what gets reported*, not what gets sent over the wire — none of these
+affect which requests waftest makes, only whether the report describing
+them is accurate. That distinction matters because a report a real
+decision gets made from has to be trustworthy.
+
+**17.1 `Finding.method` recorded the pre-upgrade method, not the one
+actually sent (HIGH).** `build_request()` in `http_engine.py` silently
+upgrades `method` from GET to POST for 18 of the 28 injection points
+(`body_json`, `body_form`, `json_nested`, and 15 more body-shaped points)
+— by design, since you can't put a JSON body on a GET and have most
+servers accept it. But `bypass.py`'s `Finding.method`, `adaptive.py`'s
+`AdaptiveResult`, and `score.py`'s `false_negative_examples`/
+`false_positive_examples` all recorded the caller's *original* method
+argument, not the actual upgraded one `build_request` returned — so every
+report for those 18 points said "GET" when the request sent was really a
+POST. (`curl_repro` in `report/__init__.py` was unaffected — it already
+rebuilds the request itself and reads `req["method"]` correctly, so copy-
+pasting a repro command always worked; only the method *label* shown
+elsewhere was wrong.) Fixed by reading `req["method"]` (and `req["url"]`,
+continuing §16's fix) at every call site instead of the pre-call variable.
+Live-verified: a `deserialization`/`body_json` finding against
+`examples/mock_waf_server.py` now correctly shows `POST`, not `GET`, in
+console, JSON, and (by inspection) HTML/SARIF output. 2 new regression
+tests in `tests/test_adaptive.py` and `tests/test_calibrate.py`... (see
+below) bring the suite to 187.
+
+**17.2 Confirmed vs. unfiltered false-positive counts shown inconsistently
+(HIGH).** `legit.py` already distinguishes `confirmed_false_positives`
+(real evidence: a learned WAF marker or connection reset) from the
+unfiltered `.false_positives` (which also includes `ambiguous_false_
+positives` — blocks that rest only on a status code that's commonly an
+unrelated app/transport error, e.g. `404/405/501`) specifically so a flat
+count doesn't lie. But `cli.py` used `confirmed_false_positives` in the
+multi-target scan's per-row table (correct) while using the unfiltered
+`.false_positives` in `legit_cmd`'s own `--fail-on-block` gate, in
+`scan_cmd`'s single-target summary line, and in the multi-target
+aggregate total — so **the same run could report three different "false
+positive" numbers depending on which code path printed it**, and
+`--fail-on-block`/CI gating could trip on a wrong-URL 404 that was never
+really a WAF decision. Fixed all three to use `confirmed_false_positives`,
+matching the one path that was already correct and matching `legit.py`'s
+own stated design intent ("the number to trust as 'the WAF broke real
+traffic'").
+
+**17.3 `BlockSignature.reset_is_block` was hard-coded to `True` regardless
+of what calibration observed (LOW, dead code).** `calibrate.py` built
+`reset_is_block=reset_seen or True` — since `True` is a truthy literal,
+Python's `or` short-circuits and this *always* evaluates `True` no matter
+what `reset_seen` was, silently discarding the signal `calibrate()` had
+just computed from real probe evidence. Changed to `reset_is_block=
+reset_seen`, matching calibration's own data-driven pattern for every
+other signature field (`block_status`, `block_regex`). 2 new tests in the
+new `tests/test_calibrate.py` (the module had no test coverage at all
+before this pass) confirm it now reflects observed resets correctly in
+both directions.
+
+**17.4 `header_method_override` forces a literal GET by design, but this
+wasn't surfaced anywhere a user would see it before running `--method PUT
+--points header_method_override` and getting confused (LOW, doc gap).**
+Added a one-line note to `waftest list`'s output.
+
+**17.5 One dead no-op line removed** (`http_engine.py`'s `query` branch:
+`if method == "GET" and base_headers is None: method = "GET"` — assigns a
+variable to its own current value under a condition that changes nothing;
+removed).
+
+**17.6 Transitional note for anyone diffing across this fix.** Because
+17.1 changes what many findings now record for `method`, running `waftest
+diff` between a report generated *before* this fix and one generated
+*after* it will show every affected finding as both a fabricated new
+regression and a fabricated resolved finding — `diff.py`'s identity key
+includes `method`, so a `body_json` finding that was mislabeled "GET"
+before and correctly "POST" after looks like two different findings to
+`diff`. This is a one-time artifact of the fix, not a real change on the
+target. If you have historical reports from before 2026-12-29, don't
+`diff` them against anything generated after this fix without expecting
+that noise.
+
+Full test suite: 187 passing (up from 184): `tests/test_calibrate.py` (2,
+new module) + 1 new in `tests/test_adaptive.py` (the method-upgrade
+regression, exercising `run_bypass` end-to-end with a fake engine).
+
+---
+
+## 18. Pre-production gap analysis (not yet implemented) — 2026-12-29
+
+A final `/deep-research` pass, run immediately before using waftest
+against a real application for the first time, asked specifically what
+*still* isn't covered. 16 claims were adversarially verified into 8
+confirmed findings. **None of these are implemented yet** — they are
+recorded here as scoped, citable roadmap items, explicitly NOT as
+blockers to a first production run with waftest's current capabilities
+(desync/bypass/score/legit/scan all operate at the HTTP/1.1 application
+layer, which is unaffected by any of the gaps below).
+
+**18.1 HTTP/2-to-HTTP/1.1 downgrade smuggling (H2.CL/H2.TE) — confirmed,
+not implemented.** PortSwigger research (James Kettle,
+portswigger.net/research/http2) documents real-world cases: every site
+behind Imperva's Cloud WAF was vulnerable to H2.TE desync, AWS ALB to
+H2.TE via a forbidden Transfer-Encoding header, Netflix's Zuul/Netty stack
+to H2.CL (CVE-2021-21295, since patched). `waftest/desync.py` is
+explicitly HTTP/1.1-only (raw-socket CL.TE/TE.CL/TE.TE) — it has no
+HTTP/2 frame-level desync probing. Implementing this needs raw HTTP/2
+frame control (most Python HTTP/2 client libraries, including httpx's h2
+support, don't expose the kind of malformed/under-the-spec frames this
+needs) — a real engineering lift, not a quick addition.
+
+**18.2 HTTP/3 (QUIC) desync — confirmed, not implemented.**
+CVE-2026-33555 (HAProxy 2.6-3.3.5, fixed 3.3.6): a QUIC fast-path treats a
+standalone STREAM frame with the FIN bit and an empty buffer as a
+complete request without checking it against a previously declared
+Content-Length, desyncing HAProxy from the backend. waftest has no
+QUIC/HTTP-3 support at all (httpx itself has no QUIC transport).
+Implementing this would need a QUIC-capable client library (e.g.
+`aioquic`) — a new dependency and a new protocol layer.
+
+**18.3 Two 2026 ModSecurity/CRS CVEs give concrete, codeable bypass
+primitives — confirmed, partially coverable cheaply.**
+(a) CVE-2026-52747 (fixed libmodsecurity 3.0.16): the multipart parser
+silently strips embedded CR/CRLF from non-file form-field values before
+populating ARGS/ARGS_POST, so a CRLF-dependent payload carried in a
+multipart field can evade any CRS rule relying on that line break to
+match. (b) CVE-2026-104269 / GHSA-5pww-8rfg-9crf (fixed 3.0.17, CVSS
+8.6): CRS rules 920120/922100/922110 only inspect the plain
+`Content-Disposition: filename=` parameter, never the RFC 2231
+`filename*=` extended form — sending both (`filename=safe.jpg;
+filename*=UTF-8''shell.php`) with an image Content-Type lets CRS see only
+the safe extension while an RFC-compliant backend (Go/Python/Node/Java,
+NOT PHP) saves the dangerous filename. waftest already has multipart/
+boundary/charset tricks and RFC 2231 *boundary* encoding, but not this
+specific dual `filename=`/`filename*=` trick or CRLF-in-field-value
+smuggling — **this is the smallest, most self-contained addition of the
+three protocol-level gaps** (a new multipart-body mutation, no new
+protocol layer), a good candidate for a near-term follow-up pass.
+
+**18.4 WAFFLED fuzzing study validates the existing strategy, suggests
+broader coverage — confirmed, informational.** A 2025 Northeastern/
+Dartmouth academic paper (arXiv:2503.10846, ACSAC 2025) found 1,207
+distinct parser-discrepancy bypasses across AWS WAF, Azure WAF, Google
+Cloud Armor, Cloudflare, and ModSecurity by fuzzing non-malicious
+JSON/multipart/XML headers and body segments — confirming content-type/
+parser-confusion as the single highest-yield bypass category in current
+research, which is already waftest's core strategy. Two related claims
+about a web-wide content-type-interchangeability measurement were
+explicitly REFUTED (0-3 both times) and must not be cited.
+
+**18.5 HTTP Parameter Pollution + server-side comma-joining — confirmed
+(medium confidence), not implemented.** ASP.NET's
+`HttpUtility.ParseQueryString()` joins duplicate query parameters with
+commas server-side, so `q=1'&q=alert(1)&q='2` becomes `1',alert(1),'2` —
+most WAFs inspect each parameter instance separately, not the joined
+server-side value, so the fragments reassemble into executable JS via the
+comma operator after the backend joins them. An Ethiack 2026 study found
+17.6%-70.6% bypass rates across 17 real WAF configs for this specific
+technique (the per-vendor breakdown in that study was explicitly REFUTED
+0-3 and must not be cited — only the aggregate range and mechanism are
+confirmed). Not yet encoded as a dedicated mutation; a candidate for the
+HPP-related follow-up alongside 18.3.
+
+**18.6 JA3/JA4 TLS-fingerprint limits — confirmed, explains an existing
+limitation rather than a new bug.** A Feb 2026 academic paper (Istanbul
+Technical University, arXiv:2602.09606) states in its own authors'
+limitations section: rotating User-Agent/IP alone does NOT change a
+client's JA4 fingerprint (computed purely from the TLS Client Hello,
+independent of the HTTP layer) — so waftest's `--bot` category, which
+only varies User-Agent, is fully fingerprintable by a JA4-aware WAF
+regardless of how many user-agents it tries. Conversely, TLS-stack-
+spoofing tools (curl-impersonate, uTLS-based) CAN bitwise-match a real
+browser's Client Hello and defeat JA4 entirely. This confirms the
+TLS/JA3-JA4 impersonation gap already named in this project's longer-
+standing roadmap list (curl_cffi integration, deferred across several
+earlier passes for insufficient sourcing) — now backed by a citable
+primary source. Still not implemented; still the right scope for a
+dedicated future pass given the new dependency surface (a TLS-fingerprint-
+spoofing library) it would require.
+
+**18.7 WebSocket-passthrough bypass via client-controlled headers —
+confirmed, narrow.** A caddy-waf maintainer's own Dec 2026 issue
+(github.com/fabriziosalmi/caddy-waf/issues/281) confirms that excluding
+requests from WAF inspection based on `Connection`/`Upgrade` header
+values (a common real-time-traffic passthrough workaround) is a full
+bypass, since those headers are entirely client-controlled — any client,
+not just a genuine WebSocket one, can set them on an ordinary request to
+skip inspection on that route. Three more speculative claims about
+deeper post-upgrade frame-level inspection gaps in the same project were
+explicitly REFUTED (0-3, 1-2 votes) and must not be reported as
+confirmed. This is implementable cheaply as a new mutation (send
+`Connection: Upgrade` / `Upgrade: websocket` on an ordinary, non-WebSocket
+request to the real target endpoint) — a good small follow-up candidate.
+
+**18.8 Rollback-plan-before-deployment — confirmed, generic (medium
+confidence), informational only.** AWS Well-Architected guidance
+(OPS06-BP01) says to document and test a rollback plan before deploying
+to production — general operational-excellence guidance applied by
+analogy here, not WAF-testing-specific. A related, more specific claim
+(that AWS recommends scoping the *first run of a new scanner* into small
+batches to limit blast radius) was explicitly REFUTED (0-3) and is not
+supported by the source — don't cite it as an AWS recommendation.
+
+**Open questions — no claim survived verification, explicitly NOT
+confirmed findings, recorded so a future pass doesn't need to re-search
+from scratch:**
+- gRPC-specific (post-upgrade, HTTP/2-trailer, protobuf-framing) WAF
+  inspection blind spots: unresearched, no surviving claim either way.
+- GraphQL-specific WAF-evasion query crafting (alias-batching to split a
+  malicious query across sub-queries, introspection-derived schema abuse)
+  despite waftest already shipping a static GraphQL payload corpus
+  (`corpus/payloads/graphql.yaml`) — no 2025-2026 research claim survived
+  verification on this specific angle.
+- A citable, WAF-testing-specific (not generic-deployment) methodology
+  for safely scoping blast radius/rate limits/kill-switches on a live
+  production first run, beyond the one generic AWS rollback-plan item
+  above — several blog-quality claims (staged canary rollout percentages,
+  a timed kill-switch demonstration) were surfaced during search but
+  **did not survive the 3-vote adversarial verification step** and are
+  explicitly excluded here; they should not be treated as confirmed
+  practice, only as leads for a future, better-sourced pass.
+- Whether a lightweight, authorized way exists for a testing tool like
+  waftest to vary TLS Client Hello parameters (via a controlled uTLS/
+  curl-impersonate integration) to measure JA4-based detection coverage
+  without fully impersonating one specific real user's fingerprint.
+
+**Recommendation:** none of 18.1-18.8 block a first production run.
+waftest's current capabilities (HTTP/1.1 application-layer bypass/score/
+legit/scan, with the §17 correctness fixes applied) test real, current
+attack surface. 18.3 (multipart `filename=`/`filename*=` dual-header) and
+18.7 (WebSocket-passthrough header mutation) are the cheapest, most
+self-contained next additions if a further pass is wanted; 18.1/18.2/18.6
+each require a new protocol layer or dependency and are properly scoped
+as separate, larger future passes — not something to rush in before a
+first live run.

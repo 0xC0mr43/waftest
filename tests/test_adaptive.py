@@ -142,3 +142,50 @@ def test_run_bypass_populates_finding_url_end_to_end():
     for f in findings:
         assert f.url, "Finding.url must be populated, not left blank"
         assert f.url.startswith("http://t/api/widgets?")
+
+
+def test_run_bypass_reports_the_actual_upgraded_method_not_the_requested_one():
+    """build_request silently upgrades GET->POST for body-shaped points
+    (body_json/body_form/json_nested/...). Finding.method must reflect
+    what was ACTUALLY sent, never the method the caller originally asked
+    for -- otherwise every report lies about the method for 18 of the 28
+    injection points."""
+    import httpx
+
+    from waftest.bypass import run_bypass
+
+    class _AlwaysBlockEngine:
+        def client(self, base_headers=None):
+            return httpx.AsyncClient()
+
+        async def send(self, client, **req):
+            return ResponseRecord(status=403, body_len=10, body_snippet="blocked", elapsed_ms=1.0)
+
+    run = asyncio.run(run_bypass(
+        _AlwaysBlockEngine(), target="http://t/api/widgets", categories=["xss"], sig=_sig(),
+        method="GET", points=["body_json"], depth=0, encoders=["plain"], max_chains=5,
+        limit=1, learn=False,
+    ))
+    # Blocked baseline with no surviving mutation chains -> unresolved, no
+    # findings. Re-run with a passthrough engine to force an unmutated_pass
+    # finding and check ITS method instead.
+    class _AlwaysPassEngine:
+        def client(self, base_headers=None):
+            return httpx.AsyncClient()
+
+        async def send(self, client, **req):
+            return ResponseRecord(status=200, body_len=500, body_snippet="ok", elapsed_ms=1.0)
+
+    run2 = asyncio.run(run_bypass(
+        _AlwaysPassEngine(), target="http://t/api/widgets", categories=["xss"], sig=_sig(),
+        method="GET", points=["body_json"], depth=0, encoders=["plain"], max_chains=5,
+        limit=1, learn=False,
+    ))
+    findings = run2.all_findings
+    assert findings, "expected an unmutated_pass finding for an always-passing WAF"
+    for f in findings:
+        assert f.point == "body_json"
+        assert f.method == "POST", (
+            f"body_json silently upgrades GET->POST in build_request; "
+            f"Finding.method must say POST, not {f.method!r}"
+        )

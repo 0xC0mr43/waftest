@@ -125,11 +125,11 @@ async def _probe_point(
     base_headers: Optional[dict],
     sig: BlockSignature,
     counter: _Counter,
-) -> Tuple[str, ResponseRecord]:
+) -> Tuple[str, str, ResponseRecord]:
     req = build_request(method, url, payload, point, param, base_headers)
     resp = await engine.send(client, **req)
     counter.inc()
-    return req["url"], resp
+    return req["url"], req["method"], resp
 
 
 async def _handle_payload_point(
@@ -138,7 +138,12 @@ async def _handle_payload_point(
     stats: Optional[Dict[str, Dict[str, int]]] = None, adaptive_budget: int = 0,
 ):
     # 1. Baseline: does the WAF block this payload raw at this point?
-    base_url, base_resp = await _probe_point(
+    # NOTE: build_request can silently upgrade GET -> POST for body-shaped
+    # points (body_json/body_form/json_nested/...) — always report the
+    # ACTUAL method sent (req["method"]), never the method the caller asked
+    # for, so console/JSON/HTML/SARIF output never claims a request was a
+    # GET when it was really a POST.
+    base_url, base_method, base_resp = await _probe_point(
         engine, client, method, url, payload, point, param, base_headers, sig, counter
     )
     base_verdict = classify(base_resp, sig)
@@ -154,7 +159,7 @@ async def _handle_payload_point(
                 kind="unmutated_pass", chain="plain", sent=payload,
                 status=base_resp.status, verdict=base_verdict.value,
                 body_len=base_resp.body_len, param=param,
-                method=method, tag=response_tag(base_resp), url=base_url,
+                method=base_method, tag=response_tag(base_resp), url=base_url,
             ))
         return  # already a bypass; no need to mutate
 
@@ -184,7 +189,7 @@ async def _handle_payload_point(
                     kind="mutation_bypass", chain=chain.describe(), sent=sent,
                     status=resp.status, verdict="passed",
                     body_len=resp.body_len, param=param,
-                    method=method, tag=response_tag(resp), url=req["url"],
+                    method=req["method"], tag=response_tag(resp), url=req["url"],
                 ))
                 if stats is not None:
                     record_success(stats, category, chain)
@@ -214,7 +219,7 @@ async def _handle_payload_point(
                     kind="mutation_bypass", chain=f"adaptive:{outcome.chain.describe()}",
                     sent=outcome.sent, status=outcome.resp.status, verdict="passed",
                     body_len=outcome.resp.body_len, param=param,
-                    method=method, tag=response_tag(outcome.resp), url=outcome.url,
+                    method=outcome.method, tag=response_tag(outcome.resp), url=outcome.url,
                 ))
                 if stats is not None:
                     record_success(stats, category, outcome.chain)

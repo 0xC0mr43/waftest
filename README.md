@@ -576,6 +576,12 @@ Every command that classifies a response explicitly tracks **both**:
   encoding, injection point, status — kept per category so the count is
   always backed by evidence you can act on, not just a number).
 
+Every finding/example above also carries the **exact method and URL it was
+produced against** (`Finding.url`, and `method`/`url` on `score`'s evidence
+lists) — console, JSON, HTML, and SARIF output all show it, so a reviewer
+never has to reverse-engineer which real endpoint a CRITICAL finding or a
+false positive actually hit out of a curl command.
+
 Both directions report an explicit **rate** (`false_positive_rate`,
 `false_negative_rate`) computed **only over resolved requests**
 (blocked + passed) — a network error, timeout, or a response the signature
@@ -686,6 +692,13 @@ distorts the false-positive/false-negative counts.
       `score`'s existing `overall` metric was already mathematically
       identical to Fastly's WAF Efficacy Framework's balanced-accuracy
       methodology — now labeled and documented as such — §15.3.
+- [x] **Every finding now names its exact endpoint** (`Finding.url`,
+      `method`/`url` on score's false-negative/false-positive evidence):
+      findings previously carried category/point/chain/payload but not the
+      exact request URL as its own field — now wired through console,
+      JSON, HTML and SARIF output, plus a new Executive Summary and
+      false-negative/false-positive evidence tables in `scan`'s HTML
+      report — §16.
 - [ ] Origin-IP-exposure check (`waftest origin-check`, passive-OSINT-only,
       its own consent gate) — researched, design sketched, not yet built
       (§6.2 — deliberately deferred: different trust model than the rest of

@@ -95,6 +95,7 @@ class AdaptiveResult:
     resp: ResponseRecord
     requests_used: int
     found: bool  # True only if this chain actually bypassed the WAF
+    url: str = ""  # the exact request URL this candidate was sent to
 
 
 async def adaptive_search(
@@ -128,26 +129,27 @@ async def adaptive_search(
         sent = chain.apply(payload)
         req = build_request(method, url, sent, point, param, base_headers)
         resp = await engine.send(client, **req)
-        return sent, resp
+        return sent, resp, req["url"]
 
     population = [_random_chain(tnames, encoders, rng) for _ in range(population_size)]
     used = 0
-    ranked: List[Tuple[float, MutationChain, str, ResponseRecord]] = []
+    ranked: List[Tuple[float, MutationChain, str, ResponseRecord, str]] = []
 
     for _gen in range(generations):
         scored = []
         for chain in population:
             if used >= budget:
                 break
-            sent, resp = await probe(chain)
+            sent, resp, req_url = await probe(chain)
             used += 1
             if classify(resp, sig) == Verdict.PASSED:
-                return AdaptiveResult(chain=chain, sent=sent, resp=resp, requests_used=used, found=True)
-            scored.append((_fitness(resp, sig), chain, sent, resp))
+                return AdaptiveResult(chain=chain, sent=sent, resp=resp, requests_used=used,
+                                      found=True, url=req_url)
+            scored.append((_fitness(resp, sig), chain, sent, resp, req_url))
         ranked = sorted(scored + ranked, key=lambda t: t[0], reverse=True)[:population_size]
         if used >= budget or not ranked:
             break
-        parents = [c for _, c, _, _ in ranked]
+        parents = [c for _, c, _, _, _ in ranked]
         next_gen = list(parents[: max(1, population_size // 3)])  # elitism
         while len(next_gen) < population_size:
             a, b = rng.choice(parents), rng.choice(parents)
@@ -158,6 +160,7 @@ async def adaptive_search(
         population = next_gen
 
     if ranked:
-        _, chain, sent, resp = ranked[0]
-        return AdaptiveResult(chain=chain, sent=sent, resp=resp, requests_used=used, found=False)
+        _, chain, sent, resp, req_url = ranked[0]
+        return AdaptiveResult(chain=chain, sent=sent, resp=resp, requests_used=used,
+                              found=False, url=req_url)
     return None

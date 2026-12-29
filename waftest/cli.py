@@ -457,6 +457,7 @@ def _print_summary(run) -> None:
             tag_note = " [yellow]\\[429 — recheck under less aggressive rate limiting][/]"
         console.print(f"  [red]{sev}[/] {f.category}/{f.point} via "
                       f"[cyan]{f.chain}[/]  payload=[dim]{f.payload[:60]}[/]{tag_note}")
+        console.print(f"      [dim]{f.method} {f.url or run.target}[/]")
     if len(findings) > 15:
         console.print(f"  … and {len(findings) - 15} more (see --json/--html report).")
 

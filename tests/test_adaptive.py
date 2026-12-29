@@ -51,6 +51,7 @@ def test_adaptive_search_finds_a_real_bypass_when_one_exists():
     assert "<script" not in outcome.sent
     assert outcome.requests_used <= 60
     assert engine.calls == outcome.requests_used
+    assert outcome.url == "http://t/x"  # header-point chains don't change the URL itself
 
 
 def test_adaptive_search_respects_request_budget_when_no_bypass_possible():
@@ -109,3 +110,35 @@ def test_mutate_chain_changes_something():
     rng = random.Random(0)
     mutated = [_mutate_chain(chain, ["t1", "t2", "t3"], ["plain", "url"], rng) for _ in range(10)]
     assert any(m != chain for m in mutated)
+
+
+def test_run_bypass_populates_finding_url_end_to_end():
+    """A professional report needs to say WHICH endpoint a finding hit, not
+    just the base target — this locks in that Finding.url is actually wired
+    through run_bypass for both unmutated and mutation-chain findings."""
+    import httpx
+
+    from waftest.bypass import run_bypass
+
+    class _QueryEngine:
+        """Blocks any query containing the literal '<script' substring —
+        mutation chains that break up that substring bypass it."""
+        def client(self, base_headers=None):
+            return httpx.AsyncClient()
+
+        async def send(self, client, **req):
+            blocked = "<script" in req["url"]
+            return ResponseRecord(status=403 if blocked else 200,
+                                  body_len=10 if blocked else 500,
+                                  body_snippet="blocked" if blocked else "ok", elapsed_ms=1.0)
+
+    run = asyncio.run(run_bypass(
+        _QueryEngine(), target="http://t/api/widgets", categories=["xss"], sig=_sig(),
+        points=["query"], depth=2, encoders=["plain", "url"], max_chains=20,
+        limit=1, learn=False,
+    ))
+    findings = run.all_findings
+    assert findings, "expected at least one bypass finding for this setup"
+    for f in findings:
+        assert f.url, "Finding.url must be populated, not left blank"
+        assert f.url.startswith("http://t/api/widgets?")

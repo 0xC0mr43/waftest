@@ -95,15 +95,18 @@ def write_json(run: BypassRun, path: str, meta: dict) -> None:
 def write_html(run: BypassRun, path: str, meta: dict) -> None:
     rows = []
     for f in run.all_findings:
-        repro = curl_repro(f, run.target, f.method or meta.get("method", "GET"),
-                           meta.get("headers"), meta.get("verify_tls", True))
+        method = f.method or meta.get("method", "GET")
+        repro = curl_repro(f, run.target, method, meta.get("headers"), meta.get("verify_tls", True))
         rows.append(
             "<tr class='{cls}'><td>{sev}</td><td>{cat}</td><td>{pt}</td>"
+            "<td><code>{method} {url}</code></td>"
             "<td><code>{chain}</code></td><td><code>{pl}</code></td>"
             "<td>{st}</td><td><pre>{repro}</pre></td></tr>".format(
                 cls="crit" if f.kind == "unmutated_pass" else "high",
                 sev=_severity(f), cat=_html.escape(f.category),
-                pt=_html.escape(f.point), chain=_html.escape(f.chain),
+                pt=_html.escape(f.point), method=_html.escape(method),
+                url=_html.escape(f.url or run.target),
+                chain=_html.escape(f.chain),
                 pl=_html.escape(f.payload[:120]), st=f.status,
                 repro=_html.escape(repro),
             )
@@ -115,13 +118,27 @@ def write_html(run: BypassRun, path: str, meta: dict) -> None:
             up=r.unmutated_passes, mb=r.mutation_bypasses, pr=r.protection_rate)
         for cat, r in run.categories.items()
     )
+    findings = run.all_findings
+    worst = max(run.categories.values(), key=lambda r: r.false_negative_count, default=None)
+    exec_summary = (
+        "<p><b>{nfind} finding(s)</b> across {ncat} category/categories, "
+        "{nreq} requests sent. False negatives (malicious requests that got through): "
+        "<b style='color:#b00020'>{fn} ({fnr}%)</b>.{worst}</p>".format(
+            nfind=len(findings), ncat=len(run.categories), nreq=run.total_requests,
+            fn=run.false_negative_count, fnr=run.false_negative_rate,
+            worst=(f" Weakest category: <b>{_html.escape(worst.category)}</b> "
+                   f"({worst.false_negative_count} false negative(s), "
+                   f"{worst.protection_rate}% protection)." if worst and worst.false_negative_count else ""),
+        )
+    )
     doc = _HTML_TMPL.format(
         target=_html.escape(run.target),
         generated=datetime.utcnow().isoformat() + "Z",
         total=run.total_requests,
-        nfind=len(run.all_findings),
+        nfind=len(findings),
+        exec_summary=exec_summary,
         summary=summ,
-        rows="".join(rows) or "<tr><td colspan=7>No bypasses found — WAF held.</td></tr>",
+        rows="".join(rows) or "<tr><td colspan=8>No bypasses found — WAF held.</td></tr>",
     )
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(doc)
@@ -140,8 +157,8 @@ def _sarif_result(f: Finding, target: str) -> dict:
         "ruleId": rule_id,
         "level": level,
         "message": {"text": msg},
-        "locations": [{"physicalLocation": {"artifactLocation": {"uri": target}}}],
-        "properties": {"method": f.method, "status": f.status, "tag": f.tag,
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": f.url or target}}}],
+        "properties": {"method": f.method, "status": f.status, "tag": f.tag, "url": f.url or target,
                        "chain": f.chain, "category": f.category, "point": f.point},
     }
 
@@ -267,17 +284,20 @@ def write_method_sweep_html(runs_by_method: Dict[str, BypassRun], path: str, met
             repro = curl_repro(f, run.target, m, meta.get("headers"), meta.get("verify_tls", True))
             rows.append(
                 "<tr class='{cls}'><td>{sev}</td><td>{cat}</td><td>{pt}</td>"
+                "<td><code>{m} {url}</code></td>"
                 "<td><code>{chain}</code></td><td><pre>{repro}</pre></td></tr>".format(
                     cls="crit" if f.kind == "unmutated_pass" else "high",
                     sev=_severity(f), cat=_html.escape(f.category),
-                    pt=_html.escape(f.point), chain=_html.escape(f.chain),
+                    pt=_html.escape(f.point), m=_html.escape(m),
+                    url=_html.escape(f.url or run.target),
+                    chain=_html.escape(f.chain),
                     repro=_html.escape(repro)))
         sections.append(
             "<h2>{m} findings ({n})</h2>"
             "<table><tr><th>Severity</th><th>Category</th><th>Point</th>"
-            "<th>Chain</th><th>Reproduce</th></tr>{rows}</table>".format(
+            "<th>Method &amp; URL</th><th>Chain</th><th>Reproduce</th></tr>{rows}</table>".format(
                 m=m, n=len(run.all_findings),
-                rows="".join(rows) or "<tr><td colspan=5>No bypasses found — WAF held.</td></tr>"))
+                rows="".join(rows) or "<tr><td colspan=6>No bypasses found — WAF held.</td></tr>"))
     doc = _SCAN_TMPL.format(
         target=_html.escape(meta.get("target", next(iter(runs_by_method.values())).target if runs_by_method else "")),
         generated=datetime.utcnow().isoformat() + "Z",
@@ -635,6 +655,24 @@ def write_scan_html(path: str, meta: dict, *, fingerprint=None, calibration=None
     target = meta.get("target", "")
     sections = []
 
+    exec_bits = []
+    if score is not None:
+        exec_bits.append(
+            f"Grade <b>{score.grade}</b> (balanced accuracy {score.balanced_accuracy}%) &middot; "
+            f"<b style='color:#b00020'>{score.false_negative_count} false negative(s)</b> "
+            f"({score.false_negative_rate}%) &middot; "
+            f"<b style='color:#b00020'>{score.benign.blocked} false positive(s)</b> "
+            f"({score.benign.false_positive_rate}%)."
+        )
+    if bypass is not None:
+        exec_bits.append(f"<b>{len(bypass.all_findings)} bypass finding(s)</b> across "
+                          f"{len(bypass.categories)} categor{'y' if len(bypass.categories) == 1 else 'ies'}.")
+    if legit is not None:
+        exec_bits.append(f"Legitimate-traffic check: <b>{legit.legit_pass_rate}%</b> of "
+                          f"{legit.total_requests} real request(s) passed.")
+    if exec_bits:
+        sections.append("<h2>Executive summary</h2><p>" + " ".join(exec_bits) + "</p>")
+
     if fingerprint is not None:
         waf = ", ".join(fingerprint.detected) or fingerprint.wafw00f or "none detected"
         sections.append(f"<h2>WAF fingerprint</h2><p><b>{_html.escape(waf)}</b></p>")
@@ -665,25 +703,55 @@ def write_scan_html(path: str, meta: dict, *, fingerprint=None, calibration=None
                 fp=score.benign.blocked, bt=score.benign.total,
                 fpr=score.benign.false_positive_rate, rows=srows)
         )
+        fn_examples = [
+            (c, ex) for c, s in score.categories.items() for ex in s.false_negative_examples
+        ]
+        if fn_examples:
+            fnrows = "".join(
+                "<tr><td>{c}</td><td><code>{m} {u}</code></td><td>{p}</td><td>{st}</td></tr>".format(
+                    c=_html.escape(c), m=_html.escape(ex.get("method", "GET")),
+                    u=_html.escape(ex.get("url", score.target)),
+                    p=_html.escape(ex.get("payload", "")[:120]), st=ex.get("status"))
+                for c, ex in fn_examples
+            )
+            sections.append(
+                "<h3>False-negative evidence (malicious requests that got through)</h3>"
+                "<table><tr><th>Category</th><th>Method &amp; URL</th><th>Payload</th>"
+                "<th>Status</th></tr>{rows}</table>".format(rows=fnrows))
+        if score.benign.false_positive_examples:
+            fprows = "".join(
+                "<tr><td><code>{m} {u}</code></td><td>{p}</td><td>{st}</td></tr>".format(
+                    m=_html.escape(ex.get("method", "GET")),
+                    u=_html.escape(ex.get("url", score.target)),
+                    p=_html.escape(ex.get("payload", "")[:120]), st=ex.get("status"))
+                for ex in score.benign.false_positive_examples
+            )
+            sections.append(
+                "<h3>False-positive evidence (legitimate requests wrongly blocked)</h3>"
+                "<table><tr><th>Method &amp; URL</th><th>Payload</th>"
+                "<th>Status</th></tr>{rows}</table>".format(rows=fprows))
 
     if bypass is not None:
         brows = []
         for f in bypass.all_findings:
-            repro = curl_repro(f, bypass.target, f.method or meta.get("method", "GET"),
-                               meta.get("headers"), meta.get("verify_tls", True))
+            method = f.method or meta.get("method", "GET")
+            repro = curl_repro(f, bypass.target, method, meta.get("headers"), meta.get("verify_tls", True))
             brows.append(
                 "<tr class='{cls}'><td>{sev}</td><td>{cat}</td><td>{pt}</td>"
+                "<td><code>{method} {url}</code></td>"
                 "<td><code>{chain}</code></td><td><pre>{repro}</pre></td></tr>".format(
                     cls="crit" if f.kind == "unmutated_pass" else "high",
                     sev=_severity(f), cat=_html.escape(f.category),
-                    pt=_html.escape(f.point), chain=_html.escape(f.chain),
+                    pt=_html.escape(f.point), method=_html.escape(method),
+                    url=_html.escape(f.url or bypass.target),
+                    chain=_html.escape(f.chain),
                     repro=_html.escape(repro)))
         sections.append(
             "<h2>Bypass findings ({n})</h2>"
             "<table><tr><th>Severity</th><th>Category</th><th>Point</th>"
-            "<th>Chain</th><th>Reproduce</th></tr>{rows}</table>".format(
+            "<th>Method &amp; URL</th><th>Chain</th><th>Reproduce</th></tr>{rows}</table>".format(
                 n=len(bypass.all_findings),
-                rows="".join(brows) or "<tr><td colspan=5>No bypasses found.</td></tr>"))
+                rows="".join(brows) or "<tr><td colspan=6>No bypasses found.</td></tr>"))
 
     if legit is not None:
         lrows = []
@@ -744,13 +812,15 @@ tr.high td:first-child{{color:#c67100;font-weight:700}}
 <h1>waftest — WAF bypass report</h1>
 <p class="meta">Target: <b>{target}</b><br>Generated: {generated}<br>
 Total requests: {total} &middot; Findings: <b>{nfind}</b></p>
+<h2>Executive summary</h2>
+{exec_summary}
 <h2>Per-category summary</h2>
 <table><tr><th>Category</th><th>Payloads</th><th>Blocked raw</th>
 <th>Missed raw (CRIT)</th><th>Bypassed via mutation</th><th>Protection rate</th></tr>
 {summary}</table>
 <h2>Findings</h2>
-<table><tr><th>Severity</th><th>Category</th><th>Point</th><th>Mutation chain</th>
-<th>Base payload</th><th>Status</th><th>Reproduce (curl)</th></tr>
+<table><tr><th>Severity</th><th>Category</th><th>Point</th><th>Method &amp; URL</th>
+<th>Mutation chain</th><th>Base payload</th><th>Status</th><th>Reproduce (curl)</th></tr>
 {rows}</table>
 <p class="meta">Authorized QA testing artifact. Reproduce findings against your own
 environment only.</p></body></html>"""

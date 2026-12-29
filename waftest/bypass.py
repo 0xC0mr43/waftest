@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .adaptive import adaptive_search
 from .chain_stats import DEFAULT_STATS_PATH, load_stats, rank_chains, record_success, save_stats
@@ -34,6 +34,9 @@ class Finding:
     param: str
     method: str = "GET"       # the HTTP method this finding was produced with (see --methods sweep)
     tag: Optional[str] = None  # "challenge" | "rate_limited" | None — see classify.response_tag
+    url: str = ""              # the exact request URL this finding was produced against (includes
+                                # the query string for query/path-based points) — so a report reader
+                                # never has to reverse-engineer the endpoint out of the curl repro
 
     def to_dict(self) -> dict:
         d = dict(self.__dict__)
@@ -122,11 +125,11 @@ async def _probe_point(
     base_headers: Optional[dict],
     sig: BlockSignature,
     counter: _Counter,
-) -> ResponseRecord:
+) -> Tuple[str, ResponseRecord]:
     req = build_request(method, url, payload, point, param, base_headers)
     resp = await engine.send(client, **req)
     counter.inc()
-    return resp
+    return req["url"], resp
 
 
 async def _handle_payload_point(
@@ -135,7 +138,7 @@ async def _handle_payload_point(
     stats: Optional[Dict[str, Dict[str, int]]] = None, adaptive_budget: int = 0,
 ):
     # 1. Baseline: does the WAF block this payload raw at this point?
-    base_resp = await _probe_point(
+    base_url, base_resp = await _probe_point(
         engine, client, method, url, payload, point, param, base_headers, sig, counter
     )
     base_verdict = classify(base_resp, sig)
@@ -151,7 +154,7 @@ async def _handle_payload_point(
                 kind="unmutated_pass", chain="plain", sent=payload,
                 status=base_resp.status, verdict=base_verdict.value,
                 body_len=base_resp.body_len, param=param,
-                method=method, tag=response_tag(base_resp),
+                method=method, tag=response_tag(base_resp), url=base_url,
             ))
         return  # already a bypass; no need to mutate
 
@@ -181,7 +184,7 @@ async def _handle_payload_point(
                     kind="mutation_bypass", chain=chain.describe(), sent=sent,
                     status=resp.status, verdict="passed",
                     body_len=resp.body_len, param=param,
-                    method=method, tag=response_tag(resp),
+                    method=method, tag=response_tag(resp), url=req["url"],
                 ))
                 if stats is not None:
                     record_success(stats, category, chain)
@@ -211,7 +214,7 @@ async def _handle_payload_point(
                     kind="mutation_bypass", chain=f"adaptive:{outcome.chain.describe()}",
                     sent=outcome.sent, status=outcome.resp.status, verdict="passed",
                     body_len=outcome.resp.body_len, param=param,
-                    method=method, tag=response_tag(outcome.resp),
+                    method=method, tag=response_tag(outcome.resp), url=outcome.url,
                 ))
                 if stats is not None:
                     record_success(stats, category, outcome.chain)

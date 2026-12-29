@@ -215,6 +215,7 @@ async def run_score(
                             cs.false_negative_examples.append({
                                 "payload": payload, "mutated": mutated,
                                 "encoder": enc, "point": point, "status": resp.status,
+                                "method": method, "url": req["url"],
                             })
                     else:
                         cs.unresolved += 1
@@ -248,6 +249,7 @@ async def run_score(
                             bs.false_positive_examples.append({
                                 "payload": payload, "point": point, "status": resp.status,
                                 "confidence": block_confidence(resp, sig),
+                                "method": method, "url": req["url"],
                             })
                     elif v == Verdict.PASSED:
                         bs.passed += 1

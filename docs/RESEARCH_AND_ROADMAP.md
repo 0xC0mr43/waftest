@@ -1124,3 +1124,53 @@ every existing `overall`/`grade` consumer is unaffected. One test added
 Full test suite: 180 passing (up from 174 at the end of the eighth pass):
 `tests/test_adaptive.py` (6, new) + 1 new assertion in `test_score.py`.
 Packaging verified clean, `adaptive.py` confirmed bundled in the wheel.
+
+---
+
+## 16. Professional reporting: every finding now names the exact endpoint — 2026-12-29
+
+A user review of a sample report surfaced a real gap: `bypass`'s `Finding`
+dataclass had no `url` field — every finding recorded category/point/chain/
+payload/status, but the *exact request URL* it was produced against only
+existed buried inside the per-finding curl-repro text, not as its own
+field. For a single-endpoint `--target` this is a minor inconvenience; for
+a `--methods` sweep, a multi-target `scan`, or a security team reading a
+report cold without re-deriving each URL by eye, it's a real professional-
+report gap — a reader shouldn't have to parse a curl command to find out
+which endpoint a CRITICAL finding hit.
+
+**What changed:**
+- `bypass.Finding` gained a `url: str = ""` field — the exact request URL
+  (including the query string for query/path-based injection points) —
+  populated for the baseline probe, every systematic mutation-chain probe,
+  and the adaptive-search fallback (`adaptive.AdaptiveResult` gained a
+  matching `url` field). Default-valued, so every prior report shape and
+  test stays backward compatible.
+- `score.py`'s `false_negative_examples`/`false_positive_examples` (the
+  evidence lists behind `score`'s false-negative/false-positive counts)
+  gained `method`/`url` keys for the same reason — a false positive is
+  useless to a reviewer if they can't see which real endpoint got wrongly
+  blocked.
+- `write_html`/`write_scan_html`/`write_method_sweep_html` all gained an
+  explicit "Method & URL" column in their findings tables (previously only
+  visible inside the curl repro text), and `write_scan_html` gained two new
+  pieces: an **Executive summary** paragraph at the top (grade/balanced
+  accuracy, false-negative/false-positive counts, bypass-finding count,
+  legit pass rate — one glance, no table-reading required) and dedicated
+  **false-negative / false-positive evidence tables** under the efficacy-
+  score section (previously those examples existed only in the JSON
+  output, not in any HTML report at all).
+- SARIF output's `locations[].physicalLocation.artifactLocation.uri` now
+  points at the finding's own URL instead of the run's single target —
+  more precise for GitHub code-scanning / CI dashboards, especially under
+  a `--methods` sweep.
+- Console output (`_print_summary` in `cli.py`) now prints the exact
+  method+URL under every finding line, not just in the JSON/HTML reports.
+
+Verified live against `examples/mock_waf_server.py`: console, JSON, and
+HTML outputs for the same run all show the identical per-finding URL (e.g.
+`GET http://127.0.0.1:8767?q=%3Cscript%3Ealert%281%29%3C%2Fscript%3E`).
+8 new/updated tests (`tests/test_report.py` x4, `tests/test_adaptive.py`
+x2 incl. one full `run_bypass` end-to-end integration test with a fake
+engine asserting `Finding.url` is non-blank and correctly formed). Full
+suite: 184 passing (up from 180).

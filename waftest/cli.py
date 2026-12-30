@@ -214,6 +214,72 @@ def fingerprint_cmd(target, method, point, param, headers, workers, timeout, ins
 
 
 # ---------------------------------------------------------------------------
+@cli.command("discover-api", help="Check a short list of well-known paths on --target for a "
+                                  "published OpenAPI/Swagger spec, so there's a starting point "
+                                  "for --api-file when you don't already have one.")
+@click.option("--target", required=True)
+@click.option("--timeout", default=10.0)
+@click.option("--insecure", is_flag=True)
+@click.option("--save", default=None, type=click.Path(dir_okay=False),
+              help="If a valid OpenAPI/Swagger spec is found, save the FIRST one to this "
+                   "path (ready to use as --api-file).")
+@click.option("--json", "json_out", default=None)
+def discover_api_cmd(target, timeout, insecure, save, json_out):
+    from .api_discovery import WELL_KNOWN_PATHS, discover_api_candidates
+
+    with console.status(f"[cyan]Checking {len(WELL_KNOWN_PATHS)} well-known API-doc paths on {target}…[/]"):
+        run = discover_api_candidates(target, timeout=timeout, verify_tls=not insecure)
+
+    t = Table(title=f"API discovery — {target}")
+    t.add_column("path"); t.add_column("status", justify="right"); t.add_column("content-type")
+    t.add_column("size", justify="right"); t.add_column("verdict")
+    for r in run.results:
+        if r.error:
+            verdict = f"[dim]error: {r.error}[/]"
+        elif r.looks_like_openapi_spec:
+            verdict = "[bold green]OpenAPI/Swagger spec[/]"
+        elif r.found_something:
+            verdict = "[dim]reachable, not a spec[/]"
+        else:
+            verdict = "[dim]not found[/]"
+        t.add_row(r.path, str(r.status) if r.status is not None else "-", r.content_type[:30],
+                  str(r.size), verdict)
+    console.print(t)
+
+    if run.spec_candidates:
+        console.print(f"[bold green]{len(run.spec_candidates)} published API spec(s) found.[/] "
+                      f"Use one with: waftest scan --target {target} "
+                      f"--api-file <saved-file> --authorize")
+        if save:
+            import httpx
+            first = run.spec_candidates[0]
+            with httpx.Client(timeout=timeout, verify=not insecure) as client:
+                resp = client.get(first.url)
+            with open(save, "w", encoding="utf-8") as fh:
+                fh.write(resp.text)
+            console.print(f"[green]Saved {first.url} to {save}[/]")
+    else:
+        console.print("[yellow]No published OpenAPI/Swagger spec found at any well-known path.[/] "
+                      "Try a browser HAR capture or your own API documentation with --api-file/"
+                      "--file instead — see 'waftest legit --help'.")
+
+    if json_out:
+        import json as _json
+        data = {
+            "tool": "waftest", "report": "discover-api", "target": target,
+            "results": [
+                {"path": r.path, "url": r.url, "status": r.status, "content_type": r.content_type,
+                 "size": r.size, "looks_like_openapi_spec": r.looks_like_openapi_spec,
+                 "error": r.error}
+                for r in run.results
+            ],
+        }
+        with open(json_out, "w", encoding="utf-8") as fh:
+            _json.dump(data, fh, indent=2)
+        console.print(f"[green]JSON report:[/] {json_out}")
+
+
+# ---------------------------------------------------------------------------
 @cli.command("calibrate", help="Learn how the target signals a block.")
 @click.option("--target", required=True)
 @click.option("--method", default="GET")
@@ -954,6 +1020,13 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
               help="YAML/JSON file of MULTIPLE {target, auth/headers, legit_file} entries — "
                    "runs the full scan against each and prints/writes one combined, ranked "
                    "report instead of a single --target. See waftest/targets.py for the format.")
+@click.option("--api-file", "api_file", default=None, type=click.Path(exists=True, dir_okay=False),
+              help="An OpenAPI/Swagger spec, Postman collection, .har capture, or .xlsx API "
+                   "inventory (same formats as 'legit --file') — runs the full scan against "
+                   "EVERY endpoint it declares, each with its own method, in one combined "
+                   "report, reusing --targets-file's multi-target machinery. Needs --target "
+                   "too, to resolve relative URLs, unless the spec declares an absolute base "
+                   "URL itself. Mutually exclusive with --targets-file.")
 @click.option("--json", "json_out", default=None)
 @click.option("--html", "html_out", default=None)
 @click.option("--sarif", "sarif_out", default=None,
@@ -980,24 +1053,39 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
               help="Required together with --desync (see its help).")
 def scan_cmd(target, method, categories, points, api, bot, param, headers, depth, limit, max_chains,
              workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
-             no_calibrate, no_wafw00f, legit_file, oversize, targets_file, json_out, html_out,
+             no_calibrate, no_wafw00f, legit_file, oversize, targets_file, api_file, json_out, html_out,
              sarif_out, authorize, fail_on_bypass, fail_on_block, spoof_internal_ip,
              run_desync, desync_ack):
     from .legit import load_legit_requests
     from . import report as report_mod
-    from .targets import TargetSpec, load_targets
+    from .targets import TargetSpec, load_targets, load_targets_from_api_file
+
+    if targets_file and api_file:
+        raise click.UsageError("Provide --targets-file or --api-file, not both.")
+    if api_file and not target:
+        raise click.UsageError("--api-file needs --target too, to resolve any relative URL "
+                               "the spec declares (unless the spec itself declares an "
+                               "absolute base URL via 'servers'/'host').")
 
     base_headers = _parse_headers(headers)
     if spoof_internal_ip:
         base_headers = {**INTERNAL_IP_SPOOF_HEADERS, **base_headers}
-    if targets_file:
+    if api_file:
+        try:
+            target_specs = load_targets_from_api_file(api_file, base_target=target,
+                                                       base_headers=base_headers)
+        except ValueError as e:
+            raise click.UsageError(str(e))
+        for t in target_specs:
+            t.legit_file = t.legit_file or legit_file
+    elif targets_file:
         target_specs = load_targets(targets_file)
         for t in target_specs:
             t.headers = {**base_headers, **t.headers}
             t.legit_file = t.legit_file or legit_file
     else:
         if not target:
-            raise click.UsageError("Provide --target, or --targets-file for multiple targets.")
+            raise click.UsageError("Provide --target, or --targets-file/--api-file for multiple targets.")
         target_specs = [TargetSpec(name=target, target=target, headers=base_headers,
                                    legit_file=legit_file)]
 
@@ -1033,7 +1121,7 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
         if multi:
             console.rule(f"[bold]Target: {t.name}[/]")
         res = _run_scan_once(
-            t, method, point_list, param, attack_cats, depth, max_chains, limit,
+            t, t.method or method, point_list, param, attack_cats, depth, max_chains, limit,
             workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
             no_calibrate, no_wafw00f, oversize, load_legit_requests,
             run_desync=run_desync,
@@ -1050,7 +1138,7 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
             for t, res in results:
                 safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in t.name)
                 path = f"{base}.{safe}{ext or '.html'}"
-                meta = {"method": method, "headers": t.headers, "verify_tls": not insecure,
+                meta = {"method": t.method or method, "headers": t.headers, "verify_tls": not insecure,
                         "target": t.target, "depth": depth, "version": __version__}
                 report_mod.write_scan_html(path, meta, fingerprint=res["fp"], calibration=res["cal"],
                                            score=res["score_run"], bypass=res["bypass_run"],
@@ -1078,7 +1166,7 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
     fp, cal, score_run, bypass_run, legit_run, desync_run = (
         res["fp"], res["cal"], res["score_run"], res["bypass_run"], res["legit_run"],
         res.get("desync_run"))
-    meta = {"method": method, "headers": t.headers, "verify_tls": not insecure,
+    meta = {"method": t.method or method, "headers": t.headers, "verify_tls": not insecure,
             "target": t.target, "depth": depth, "version": __version__}
     if json_out:
         report_mod.write_scan_json(json_out, meta, fingerprint=fp, calibration=cal,

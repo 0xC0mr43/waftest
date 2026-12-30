@@ -644,6 +644,37 @@ writes one combined JSON report plus one HTML report per target. Keep
 `targets.yaml` out of version control — it's the only place real
 credentials live, and waftest never writes them anywhere else.
 
+### Testing every endpoint in an API spec (`discover-api`, `scan --api-file`)
+
+Already have an OpenAPI/Swagger spec, a Postman collection, a `.har`
+capture, or an `.xlsx` list of endpoints, instead of a handful of
+hand-picked targets? Point `scan` at it directly and every declared
+endpoint — each with its own method — runs through the full pipeline in
+one combined report, the same way `--targets-file` does:
+
+```bash
+waftest scan --target https://api.example.com --api-file openapi.yaml --authorize \
+    --html report.html --json report.json
+```
+
+A relative path declared in the spec (no `servers`/`host` base URL) is
+resolved against `--target`. `.xlsx` files use the same column layout as
+`legit --file` — see `waftest/excel_loader.py`.
+
+Don't have a spec yet? `discover-api` checks a short list of well-known,
+real-world-convention paths (`/openapi.json`, `/swagger.json`,
+`/v3/api-docs`, `robots.txt`, `sitemap.xml`, …) on the target itself —
+passive, same-host only, not a brute-force sweep — and can save the
+first one it finds straight to a file:
+
+```bash
+waftest discover-api --target https://api.example.com --save openapi.json
+```
+
+See [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §18
+for the full design rationale, including what's deliberately out of
+scope (a general crawler, JS-bundle scraping for hidden endpoints).
+
 ### False positives and false negatives — how waftest measures each
 
 Every command that classifies a response explicitly tracks **both**:
@@ -701,7 +732,7 @@ distorts the false-positive/false-negative counts.
 ### Before the first run against a real production application
 
 Practical sequencing, not a cited research methodology (see
-`docs/RESEARCH_AND_ROADMAP.md` §18 for why: a dedicated search for a
+`docs/RESEARCH_AND_ROADMAP.md` §19 for why: a dedicated search for a
 WAF-testing-specific blast-radius/rollback checklist turned up only
 one generic, non-WAF-specific confirmed item — a documented-and-tested
 rollback plan per AWS Well-Architected OPS06-BP01):
@@ -850,6 +881,11 @@ rollback plan per AWS Well-Architected OPS06-BP01):
       design-only; now implemented with its own consent gate, passive
       crt.sh discovery, user-supplied `--candidate-ip`, and page/header-
       similarity scoring — §11.
+- [x] **`discover-api` command and `scan --api-file`** — passive, same-
+      host well-known-path check for a published OpenAPI/Swagger spec,
+      and spec-driven multi-endpoint scanning (OpenAPI/Swagger, Postman,
+      `.har`, `.xlsx` — each endpoint keeping its own declared HTTP
+      method) reusing `--targets-file`'s multi-target pipeline — §18.
 - [ ] Raw-request / multipart / XML body placeholders for `legit` — on
       review this is largely already covered: `LegitRequest.content`
       (raw bytes/XML/SOAP) and `.files` (multipart) are already supported
@@ -858,7 +894,7 @@ rollback plan per AWS Well-Architected OPS06-BP01):
 - [ ] HTTP/2-native desync (H2.CL/H2.TE) and HTTP/3 (QUIC) desync — both
       need a new protocol-layer client (raw HTTP/2 frame control with no
       convenient Python library; `aioquic` as a new dependency for
-      HTTP/3) — §8, §18.
+      HTTP/3) — §8, §19.
 - [ ] 0.CL / Expect-header desync (CVE-2025-32094) — investigated and
       explicitly NOT implemented: a timing-probe implementation attempt
       flagged "suspicious" against an ordinary, non-vulnerable single
@@ -867,24 +903,24 @@ rollback plan per AWS Well-Architected OPS06-BP01):
       known safe detection methods need either a canary/second-request
       technique (`desync.py` already refuses this on safety grounds) or a
       stack-specific early-response gadget with no known generic variant
-      for Apache per the source research itself — §8, §18.
+      for Apache per the source research itself — §8, §19.
 - [ ] HTTP Parameter Pollution + server-side comma-join reassembly
       (ASP.NET-style) — partially addressed by `query_hpp_triple` (a more
       aggressive split, same mechanism); the ASP.NET-specific comma-join
       reassembly server behavior itself still isn't separately modeled,
       since that's server-side behavior this black-box tool can't force
-      either way — §5, §18.
+      either way — §5, §19.
 - [ ] GraphQL alias-batching / introspection-derived evasion-query
       crafting beyond the existing static GraphQL corpus — open research
       question, no verified technique found that survived adversarial
-      verification yet — §10, §18.
+      verification yet — §10, §19.
 - [ ] gRPC/HTTP-2-native and WebSocket post-upgrade FRAME-level blind spots
       (distinct from the implemented `header_websocket_upgrade`
       handshake-header mutation) — sourcing is vendor-marketing-only for
       gRPC, and deeper WebSocket frame-inspection claims did not survive
       adversarial verification either; deliberately left unimplemented
       pending firmer evidence, per the project's standing "ground every
-      technique in a disclosed CVE/paper/advisory" rule — §13, §18.
+      technique in a disclosed CVE/paper/advisory" rule — §13, §19.
 
 ## License
 

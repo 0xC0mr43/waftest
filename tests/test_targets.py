@@ -3,7 +3,8 @@ import base64
 
 import pytest
 
-from waftest.targets import load_targets
+from waftest.legit import LegitRequest
+from waftest.targets import load_targets, load_targets_from_api_file, load_targets_from_requests
 
 
 def test_load_targets_yaml_list(tmp_path):
@@ -108,3 +109,59 @@ def test_unknown_auth_type_raises(tmp_path):
     )
     with pytest.raises(ValueError, match="auth.type"):
         load_targets(str(f))
+
+
+def test_load_targets_from_requests_keeps_each_operations_own_method():
+    reqs = [
+        LegitRequest(name="search", method="get", url="/api/search?q=x"),
+        LegitRequest(name="createUser", method="post", url="/api/users"),
+    ]
+    specs = load_targets_from_requests(reqs, base_target="https://api.example.com")
+    assert [s.method for s in specs] == ["GET", "POST"]
+    assert specs[0].target == "https://api.example.com/api/search?q=x"
+    assert specs[1].target == "https://api.example.com/api/users"
+
+
+def test_load_targets_from_requests_keeps_absolute_url_as_is():
+    reqs = [LegitRequest(name="abs", method="get", url="https://other.example.com/x")]
+    specs = load_targets_from_requests(reqs, base_target="https://api.example.com")
+    assert specs[0].target == "https://other.example.com/x"
+
+
+def test_load_targets_from_requests_merges_base_headers_under_request_headers():
+    reqs = [LegitRequest(name="r", method="get", url="/x", headers={"Authorization": "Bearer real"})]
+    specs = load_targets_from_requests(reqs, base_target="https://api.example.com",
+                                       base_headers={"Authorization": "Bearer base", "X-Extra": "1"})
+    assert specs[0].headers["Authorization"] == "Bearer real"  # request-specific header wins
+    assert specs[0].headers["X-Extra"] == "1"
+
+
+def test_load_targets_from_requests_names_are_unique_even_for_same_operation():
+    reqs = [LegitRequest(name="dup", method="get", url="/x"),
+            LegitRequest(name="dup", method="get", url="/y")]
+    specs = load_targets_from_requests(reqs)
+    assert specs[0].name != specs[1].name
+
+
+def test_load_targets_from_api_file_reads_an_openapi_spec(tmp_path):
+    import json
+    spec = {
+        "openapi": "3.0.0",
+        "paths": {
+            "/search": {"get": {"operationId": "search", "responses": {"200": {}}}},
+            "/users": {"post": {"operationId": "createUser", "responses": {"200": {}}}},
+        },
+    }
+    f = tmp_path / "api.json"
+    f.write_text(json.dumps(spec), encoding="utf-8")
+    specs = load_targets_from_api_file(str(f), base_target="https://api.example.com")
+    assert {s.method for s in specs} == {"GET", "POST"}
+    assert all(s.target.startswith("https://api.example.com/") for s in specs)
+
+
+def test_load_targets_from_api_file_raises_on_empty_spec(tmp_path):
+    import json
+    f = tmp_path / "empty.json"
+    f.write_text(json.dumps({"openapi": "3.0.0", "paths": {}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="No requests"):
+        load_targets_from_api_file(str(f), base_target="https://api.example.com")

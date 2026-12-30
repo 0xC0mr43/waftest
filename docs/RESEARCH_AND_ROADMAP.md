@@ -45,7 +45,7 @@ finding. waftest does the honest version instead:
    misconfigured instance.
 2. **Synthesize novel combinations explicitly labeled as unverified
    hypotheses**, never disguised as confirmed findings — see §15.
-3. **Say plainly where the research runs out** — see §18.
+3. **Say plainly where the research runs out** — see §19.
 
 ### Stacking independently-documented techniques
 
@@ -1091,7 +1091,64 @@ positive" numbers depending on which code path printed it.
 
 ---
 
-## 18. Open questions and explicitly deferred items
+## 18. API discovery and spec-driven endpoint testing
+
+Every technique above answers "is the WAF effective against *this one*
+endpoint" — but a real API surface is rarely one endpoint, and the
+earlier tools had no way to point at "all of them" short of writing a
+`--targets-file` entry by hand for each. Two additions close that gap,
+kept to this project's existing "guided, not blind" scope rather than
+growing into a crawler or directory brute-forcer (that is ffuf/gobuster/
+katana's job, and duplicating it would both blow up request volume
+against a target you're asked to go easy on and work against the whole
+point of a WAF-tester staying a narrow, auditable tool):
+
+- **`discover-api`** — checks a short, fixed list of real-world-
+  convention paths (`/openapi.json`, `/swagger.json`, `/v3/api-docs`,
+  `robots.txt`, `sitemap.xml`, …, see `waftest/api_discovery.py:
+  WELL_KNOWN_PATHS`) on the target itself, reporting which resolve to a
+  real, parseable OpenAPI/Swagger document. This is passive and
+  same-host only — no third-party query (unlike `origin-check`'s crt.sh
+  lookup), no open-ended wordlist. It exists purely to give a starting
+  point when no spec is already in hand; `--save` writes the first
+  match straight to a file ready for the option below.
+- **`scan --api-file <path>`** — the same formats `legit --file`
+  already accepts (OpenAPI/Swagger, Postman collection, `.har` capture,
+  `.xlsx` API inventory — see `waftest/legit.py:load_legit_requests`)
+  turned into one `TargetSpec` per declared endpoint
+  (`waftest/targets.py:load_targets_from_requests`), each keeping its
+  own HTTP method (`TargetSpec.method`, overriding `scan`'s global
+  `--method` only for that one target) — then run through the exact
+  same multi-target fingerprint→calibrate→score→bypass→legit→desync
+  pipeline and combined ranked report `--targets-file` already has, so
+  "test every endpoint my API documents" needs no hand-written
+  `targets.yaml`. A relative URL in the spec (no `servers`/`host`
+  declared) is resolved against the `--target` passed alongside
+  `--api-file`.
+
+**Deliberately out of scope**, for the same reason: a general web
+crawler or recursive link-follower, and automatic JS-bundle scraping for
+hidden endpoints (a legitimate, but heuristic and noisy, recon
+technique — not core to what a WAF-tester's own identity should be).
+Per-endpoint field/parameter mapping from the spec (injecting into the
+*actual* declared field names rather than the shared `--param`/body-
+point defaults every other `scan`/`bypass` run already uses) is also not
+attempted here — it would need a materially different injection-point
+model, and the existing shared-parameter approach is already how this
+tool treats every other multi-target run.
+
+```bash
+# Find a published spec if you don't already have one
+waftest discover-api --target https://api.example.com --save api.json
+
+# Run the full bypass-discovery pipeline against every endpoint it declares
+waftest scan --target https://api.example.com --api-file api.json --authorize \
+    --html report.html --json report.json
+```
+
+---
+
+## 19. Open questions and explicitly deferred items
 
 Recorded so a future search doesn't need to start from scratch:
 
@@ -1132,7 +1189,7 @@ which is unaffected by any of the protocol-layer gaps listed.
 
 ---
 
-## 19. Sources
+## 20. Sources
 
 - OWASP CRS — [False Positives and Tuning](https://coreruleset.org/docs/concepts/false_positives_tuning), [Paranoia Levels](https://coreruleset.org/docs/concepts/paranoia_levels)
 - Demetrio, Valenza, Costa, Lagorio — *WAF-A-MoLE: Evading Web Application Firewalls through Adversarial Machine Learning* (SAC 2020) — [arXiv:2001.01952](https://arxiv.org/pdf/2001.01952); tool: [github.com/AvalZ/waf-a-mole](https://github.com/AvalZ/waf-a-mole)

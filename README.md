@@ -42,7 +42,7 @@ code paths, no compiled dependencies. Requires Python 3.9+.
 **From GitHub, isolated (recommended — works on any OS, no venv to manage):**
 
 ```bash
-pipx install git+https://github.com/<org>/waftest.git
+pipx install git+https://github.com/0xC0mr43/waftest.git
 waftest --help
 ```
 
@@ -53,7 +53,7 @@ don't have it, or `python -m pip install --user pipx`.)
 **From a clone, for development (editable install):**
 
 ```bash
-git clone https://github.com/<org>/waftest.git
+git clone https://github.com/0xC0mr43/waftest.git
 cd waftest
 pip install -e .
 ```

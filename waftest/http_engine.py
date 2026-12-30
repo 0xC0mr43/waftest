@@ -55,12 +55,12 @@ INJECTION_POINTS = [
     "multipart_boundary_rfc2231",     # RFC 2231 extended-parameter-encoded boundary (boundary*=us-ascii''...)
     "body_quoted_printable",          # Content-Transfer-Encoding: quoted-printable body
     "body_charset_utf7_urlencoded",   # charset=utf-7 smuggled x-www-form-urlencoded body
-    # --- Twelfth-pass (2026-12-30) findings, grounded in named CVEs/issues ---
+    # --- Protocol-level findings grounded in named CVEs/issues ---
     "multipart_filename_rfc2231",  # CVE-2026-104269/GHSA-5pww-8rfg-9crf: filename*= not checked
     "multipart_crlf_nonfile",      # CVE-2026-52747: CRLF in a non-file multipart field value
     "header_websocket_upgrade",    # WebSocket-passthrough bypass (caddy-waf maintainer issue, Dec 2026)
     "query_hpp_triple",            # HPP, more aggressive 3-way split (Ethiack 2026 mechanism)
-    # --- Thirteenth-pass /deep-research findings (2026-12-30) ---
+    # --- Further protocol-level findings ---
     "body_chunked",                   # CVE-2026-129869 (SamWaf): chunked Transfer-Encoding skips body inspection
     "multipart_boundary_trailing",    # WAFFLED-inspired: boundary parameter with trailing garbage/whitespace
     "multipart_lf_only",              # WAFFLED-inspired: bare LF (no CR) as the multipart line terminator

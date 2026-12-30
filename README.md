@@ -160,7 +160,7 @@ waftest bypass --target http://127.0.0.1:8080/search --authorize --limit 10
   guesses); two more (`body_gzip_mismatch`, `header_method_override`) are
   **original synthesis — unverified hypotheses, not disclosed/confirmed
   techniques**, explained and labeled as such in
-  [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §11:
+  [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §14:
   - `query_hpp` — HTTP Parameter Pollution: payload split across duplicate
     query parameters (different backends reassemble duplicates differently)
   - `json_dupkey` — a JSON body with the same key twice: a decoy value,
@@ -298,9 +298,9 @@ drop it into CI right after a WAF config or app deploy.
 
 ## Beyond a static payload corpus: bounded adaptive search (`--adaptive-budget`)
 
-2025-2026 academic research (WAFUzz, Ouroboros, WAFBooster — peer-reviewed,
-full citations in [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md)
-§15) consistently finds search-driven/adaptive payload mutation discovers far
+Academic research (WAFUzz, Ouroboros, WAFBooster — peer-reviewed, full
+citations in [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md)
+§3) consistently finds search-driven/adaptive payload mutation discovers far
 more real WAF bypasses than a fixed payload/transform corpus (one head-to-head
 benchmark: 84% bypass rate vs. 22-24% for legacy mutation tools, same target
 WAF). Those papers train a shadow ML model or an RL policy against the target
@@ -416,7 +416,7 @@ Omit `--i-understand-the-desync-risk` to get an interactive confirmation
 instead. **If you get a suspicious finding: stop.** Don't try to confirm or
 exploit it with this tool or any other — escalate to a formal, scoped
 penetration-test engagement. See
-[`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §3.1 for the
+[`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §8 for the
 full research background and why the exploit-confirming "canary" technique
 is deliberately excluded from this tool.
 
@@ -442,7 +442,7 @@ gated behind its own extra consent flag, same pattern as `desync`.
 For any CDN-fronted WAF, if the real origin server is also reachable
 directly, an attacker can just connect to that IP and skip the WAF
 entirely — no payload mutation needed. Research cited in
-[`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §6.2/§20.3
+[`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §11
 found this common (one widely-cited analysis: ~60-70% of studied domains
 leaked their origin IP).
 
@@ -541,9 +541,9 @@ waftest bypass --target https://api.example.com/v1/search --param q \
 Opt-in only (never combined into default runs — each probe can be up to
 ~1 MiB), and most meaningful against a body-carrying `--points` such as
 `body_json`/`xml_body`/`multipart`. See
-[`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §6 for the
-full research, citations, and the architectural origin-IP-exposure risk
-(researched, deliberately not automated — see §6.2 for why).
+[`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §7 for the
+full research and citations, and §11 for the related, separately-gated
+origin-IP-exposure check (`origin-check`).
 
 ## Ensuring the WAF doesn't block legitimate traffic (post-implementation check)
 
@@ -578,7 +578,7 @@ and replay it"* — see [coreruleset.org](https://coreruleset.org/docs/concepts/
    Every **confirmed** false positive with a JSON or form body also gets an
    automatic one-request retest (original synthesis — a heuristic, not a
    disclosed technique; see
-   [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §11.3): a
+   [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §4.3): a
    structurally-identical sibling request with every value's content
    replaced by inert filler text of the same length. If the retest ALSO
    blocks, the request's *shape* is the trigger (`"structural"` —  a WAF
@@ -702,7 +702,7 @@ distorts the false-positive/false-negative counts.
 
 Practical sequencing, not a cited research methodology (see
 `docs/RESEARCH_AND_ROADMAP.md` §18 for why: a dedicated search for a
-WAF-testing-specific blast-radius/rollback checklist came back with only
+WAF-testing-specific blast-radius/rollback checklist turned up only
 one generic, non-WAF-specific confirmed item — a documented-and-tested
 rollback plan per AWS Well-Architected OPS06-BP01):
 
@@ -745,46 +745,41 @@ rollback plan per AWS Well-Architected OPS06-BP01):
 - [x] **`desync` command: HTTP/1.1 desync / request-smuggling detection**
       (raw-socket, timing-only — CL.TE/TE.CL/TE.TE; its own extra consent
       gate beyond `--authorize`; see
-      [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §3.1).
+      [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §8).
       The exploit-confirming "canary" technique remains deliberately
       unimplemented — see that section for why.
 - [x] **Cloud-WAF body-inspection size-limit bypass** (`--oversize`): 6
       opt-in probes (8/16/32/64/128 KiB, 1 MiB) targeting the documented
       inspection cutoffs of AWS WAF, Google Cloud Armor, and Cloudflare —
-      see [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §6.1.
+      see [`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §7.
 - [x] **Google Cloud Armor / Google Front End fingerprinting** added to
-      `fingerprint`'s signature table (§6.3).
+      `fingerprint`'s signature table (§13).
 - [x] **False-positive classification accuracy**: `legit` now splits
       blocks into *confirmed* (evidence-backed) vs. *ambiguous*
-      (status-only, commonly an unrelated app/method error) — §7.
+      (status-only, commonly an unrelated app/method error) — §4.2.
 - [x] **OpenAPI 3.x/Swagger 2.0 and `.xlsx` API-inventory import for `legit`**
       (and `scan --legit-file`): no hand-written request file needed if you
-      already have API docs — see §9.3 of the research doc.
+      already have API docs — see §4.1 of the research doc.
 - [x] **Multi-target/credential-set scanning**: `scan --targets-file` runs
       the full pipeline against several URLs/auth combos and writes one
-      ranked comparison report — see §9.4.
-- [x] **HTTP Parameter Pollution (`query_hpp`) and JSON parser-discrepancy
-      (`json_dupkey`) injection points** — §9.1–9.2.
+      ranked comparison report — see §15.
+- [x] **HTTP Parameter Pollution (`query_hpp`/`query_hpp_triple`) and JSON
+      parser-discrepancy (`json_dupkey`) injection points** — §5, §6.1.
 - [x] **Multipart charset confusion (`multipart_charset`, the CVE-2026-21876
       bug class) and gzip Content-Encoding confusion (`body_gzip`, the
-      documented Imperva bypass) injection points** — §9.8.
+      documented Imperva bypass) injection points** — §6.3.
 - [x] **Path-override (`header_x_original_url`/`header_x_rewrite_url`) and
       Host-confusion (`header_x_forwarded_host`) injection points, plus
       cross-cutting `--spoof-internal-ip` trust-boundary flag, plus
-      edge/gateway/serverless platform fingerprinting** — §10.
-- [ ] gRPC/HTTP-2-native and WebSocket post-upgrade blind spots — researched,
-      sourcing was vendor-marketing-only (no independent verification or
-      disclosed CVE found), deliberately deferred pending firmer evidence
-      or a concrete target — §10.3.
+      edge/gateway/serverless platform fingerprinting** — §12, §13.
 - [x] **Original-synthesis WAF bypass techniques (`body_gzip_mismatch`,
       `header_method_override`) and false-positive structural/value-specific
       diagnosis retest — explicitly labeled as unverified hypotheses /
-      heuristics, not confirmed or disclosed techniques** — §11.
+      heuristics, not confirmed or disclosed techniques** — §14, §4.3.
 - [x] **WAF Manis / "Break the Wall from Bottom" (IEEE S&P 2024) protocol-
       level evasion taxonomy: `header_dup_content_type`,
       `content_type_variant`, `multipart_boundary_rfc2231`,
-      `body_quoted_printable`, `body_charset_utf7_urlencoded`** — §12.1,
-      found via the `/deep-research` workflow.
+      `body_quoted_printable`, `body_charset_utf7_urlencoded`** — §6.2.
 - [x] **`--methods` sweep for `bypass`**: test multiple HTTP verbs in one run
       with a per-method comparison table (requests/raw-missed/mutation-
       bypass/false negatives/avg protection) and a combined JSON/HTML/SARIF
@@ -804,41 +799,25 @@ rollback plan per AWS Well-Architected OPS06-BP01):
       neither silently distorts false-positive/false-negative counts.
 - [x] **Bounded adaptive/genetic-algorithm-style mutation search**
       (`--adaptive-budget` on `bypass`) — a request-budget-capped local
-      search fallback inspired by (not a reimplementation of) 2025-2026
-      search-driven WAF-evasion research (WAFUzz, Ouroboros, WAFBooster —
-      §15.2), live-verified to find real bypasses the systematic battery
-      missed.
+      search fallback inspired by (not a reimplementation of) search-driven
+      WAF-evasion research (WAFUzz, Ouroboros, WAFBooster) — §3.2.
 - [x] **Balanced accuracy, named explicitly** (`ScoreRun.balanced_accuracy`):
       `score`'s existing `overall` metric was already mathematically
       identical to Fastly's WAF Efficacy Framework's balanced-accuracy
-      methodology — now labeled and documented as such — §15.3.
-- [x] **Every finding now names its exact endpoint** (`Finding.url`,
-      `method`/`url` on score's false-negative/false-positive evidence):
-      findings previously carried category/point/chain/payload but not the
-      exact request URL as its own field — now wired through console,
-      JSON, HTML and SARIF output, plus a new Executive Summary and
-      false-negative/false-positive evidence tables in `scan`'s HTML
-      report — §16.
-- [x] **Pre-production correctness audit**: `Finding.method` now reports
-      the method actually sent, not the pre-upgrade value (18 injection
-      points silently upgrade GET→POST); `confirmed_false_positives`
-      (not the unfiltered, ambiguous-inclusive count) now used
-      consistently everywhere a false-positive count or `--fail-on-block`
-      gate is shown; `calibrate()`'s `reset_is_block` dead-code bug fixed
-      — see §17.
-- [ ] Origin-IP-exposure check (`waftest origin-check`, passive-OSINT-only,
-      its own consent gate) — researched, design sketched, not yet built
-      (§6.2 — deliberately deferred: different trust model than the rest of
-      the tool).
+      methodology — now labeled and documented as such — §3.4.
+- [x] **Every finding names its exact endpoint** (`Finding.url`, `method`/
+      `url` on score's false-negative/false-positive evidence) — wired
+      through console, JSON, HTML and SARIF output, plus an Executive
+      Summary and false-negative/false-positive evidence tables in
+      `scan`'s HTML report — §17.
 - [x] **TLS/JA3-JA4 fingerprint impersonation** (`--impersonate` on `bypass`,
       optional `curl_cffi` dependency — `pip install waftest[impersonate]`):
       matches a real browser's TLS Client Hello so `--bot` testing can tell
       "blocked by UA string" apart from "blocked despite a legit browser
-      TLS fingerprint" — confirmed need per §18.6 (arXiv:2602.09606: JA4
-      resists UA/IP rotation since it's computed purely at the TLS layer).
-      Live-verified end-to-end against the mock WAF and against httpbin.org.
-      Degrades to a clear `UsageError` (not a crash) when the optional
-      dependency isn't installed — see §19.
+      TLS fingerprint" — see §9 (arXiv:2602.09606: JA4 resists UA/IP
+      rotation since it's computed purely at the TLS layer). Degrades to a
+      clear `UsageError` (not a crash) when the optional dependency isn't
+      installed.
 - [x] **ModSec-AdvLearn-style oracle-guided fitness for `--adaptive-budget`**
       (`--target-modsecurity`/`--anomaly-header`): when a self-hosted
       ModSecurity/CRS target is configured to echo its own
@@ -847,81 +826,65 @@ rollback plan per AWS Well-Architected OPS06-BP01):
       deviation proxy — the one case where a true oracle-guided search
       (arXiv:2308.04964) applies cleanly to this tool's black-box design.
       Falls back to the existing proxy automatically when the header is
-      absent — see §19.
+      absent — §3.3.
 - [x] HAR file import for `legit` (alongside Postman, OpenAPI, and Excel) —
       `waftest legit --file session.har`, auto-detected by extension or
-      the HAR 1.2 `log`/`entries` shape — see §19.
+      the HAR 1.2 `log`/`entries` shape — §4.1.
 - [x] **`scan --desync`**: the `desync` command's detection-only HTTP/1.1
-      timing probe is now also available as an optional 6th phase of
-      `scan`, with its own separate `--i-understand-the-desync-risk`
-      acknowledgement folded in (kept distinct from `scan`'s single
-      `--authorize`, since a true positive here can affect OTHER users'
-      traffic) — resolves the resume-point decision from the 2026-12-27
-      session; the standalone `desync` command remains available and
-      unchanged — see §19.
-- [x] **Four newly-confirmed protocol-level injection points**
+      timing probe is also available as an optional phase of `scan`, with
+      its own separate `--i-understand-the-desync-risk` acknowledgement
+      (kept distinct from `scan`'s single `--authorize`, since a true
+      positive here can affect OTHER users' traffic); the standalone
+      `desync` command remains available and unchanged — §8.
+- [x] **Protocol-level CVE-grounded injection points**
       (`multipart_filename_rfc2231` — CVE-2026-104269/GHSA-5pww-8rfg-9crf;
       `multipart_crlf_nonfile` — CVE-2026-52747; `header_websocket_upgrade`
-      — a caddy-waf maintainer's Dec 2026 issue; `query_hpp_triple` — a
-      more-aggressive 3-way HPP split per the Ethiack 2026 mechanism) —
-      see §19.
-- [ ] Raw-request / multipart / XML body placeholders for `legit` — on
-      review this is largely already covered: `LegitRequest.content`
-      (raw bytes/XML/SOAP) and `.files` (multipart) are already supported
-      generically by every loader; no further change identified as needed.
-- [ ] Latency/timing-based DoS-amplification signal (GraphQL complexity, §3.3).
-- [ ] HTTP/2-native desync (H2.CL/H2.TE) — requires an HTTP/2 frame-level
-      client; researched but deliberately deferred — see §9.6 and §18.1
-      (fresh 2026 sourcing, real-world confirmed cases). STILL deferred
-      this pass: no Python library makes raw HTTP/2 frame-level control a
-      reasonably-scoped addition, and the lift is the same big one
-      documented in §18.1, not newly reduced by anything found this pass.
-- [ ] HTTP/3 (QUIC) desync — newly identified gap, needs a QUIC-capable
-      client library (e.g. `aioquic`); see §18.2. STILL deferred this
-      pass for the same new-protocol-layer reason as HTTP/2 desync above.
-- [ ] HTTP Parameter Pollution + server-side comma-join reassembly
-      (ASP.NET-style) — see §18.5. Partially addressed this pass by
-      `query_hpp_triple` (a more aggressive split, same mechanism); the
-      ASP.NET-specific comma-join reassembly server behavior itself still
-      isn't separately modeled, since that's server-side reassembly
-      behavior this black-box tool can't force either way — the value is
-      already captured by sending the more-aggressive split and seeing if
-      more bypasses result.
-- [ ] GraphQL alias-batching / introspection-derived evasion-query
-      crafting beyond the existing static GraphQL corpus — open research
-      question, no verified 2025-2026 technique found yet; see §18
-      open questions. Re-checked this pass — still no verified technique.
-- [ ] gRPC/HTTP-2-native and WebSocket post-upgrade FRAME-level blind spots
-      (distinct from the now-implemented `header_websocket_upgrade`
-      handshake-header mutation above) — re-checked this pass, sourcing is
-      STILL vendor-marketing-only for gRPC and the deeper WebSocket
-      frame-inspection claims did not survive verification last pass
-      either (§18, "explicitly refuted/unconfirmed"); deliberately left
-      unimplemented pending firmer evidence, per the project's standing
-      "ground every technique in a disclosed CVE/paper/advisory" rule.
-- [x] **`body_chunked` injection point** — CVE-2026-129869 (SamWaf): real
-      chunked `Transfer-Encoding` framing, omitting `Content-Length`
-      entirely, to trigger documented "skip inspection on chunked/oversized
-      body" WAF behavior — see §20.1.
+      — a caddy-waf maintainer's own GitHub issue; `body_chunked` —
+      CVE-2026-129869) — §6.3, §7, §13.
 - [x] **Four WAFFLED-inspired multipart/JSON mutations**
       (`multipart_boundary_trailing`, `multipart_lf_only`,
       `multipart_content_disposition_dup`, `json_unicode_escape_key`) —
       original synthesis from named research categories, explicitly
-      labeled as such (not literal reproductions) — see §20.2.
+      labeled as such (not literal reproductions) — §6.1.
 - [x] **`origin-check` command** — origin-IP exposure check, previously
-      design-only (§6.2); now implemented with its own consent gate,
-      passive crt.sh discovery, user-supplied `--candidate-ip`, and
-      page/header-similarity scoring — see §20.3.
+      design-only; now implemented with its own consent gate, passive
+      crt.sh discovery, user-supplied `--candidate-ip`, and page/header-
+      similarity scoring — §11.
+- [ ] Raw-request / multipart / XML body placeholders for `legit` — on
+      review this is largely already covered: `LegitRequest.content`
+      (raw bytes/XML/SOAP) and `.files` (multipart) are already supported
+      generically by every loader; no further change identified as needed.
+- [ ] Latency/timing-based DoS-amplification signal (GraphQL complexity) — §10.
+- [ ] HTTP/2-native desync (H2.CL/H2.TE) and HTTP/3 (QUIC) desync — both
+      need a new protocol-layer client (raw HTTP/2 frame control with no
+      convenient Python library; `aioquic` as a new dependency for
+      HTTP/3) — §8, §18.
 - [ ] 0.CL / Expect-header desync (CVE-2025-32094) — investigated and
-      explicitly NOT implemented: a first attempt's timing probe flagged
-      "suspicious" against an ordinary non-vulnerable single server too
-      (withholding a promised body hangs ANY honest server, not just a
-      desync-vulnerable front-end/backend split — verified empirically
-      against `examples/mock_waf_server.py`), and the only known safe
-      detection methods need either a canary/second-request technique
-      (`desync.py` already refuses this on safety grounds) or a
+      explicitly NOT implemented: a timing-probe implementation attempt
+      flagged "suspicious" against an ordinary, non-vulnerable single
+      server too (withholding a promised body hangs ANY honest server,
+      not just a desync-vulnerable front-end/backend split), and the only
+      known safe detection methods need either a canary/second-request
+      technique (`desync.py` already refuses this on safety grounds) or a
       stack-specific early-response gadget with no known generic variant
-      for Apache per the source research itself — see §20.4.
+      for Apache per the source research itself — §8, §18.
+- [ ] HTTP Parameter Pollution + server-side comma-join reassembly
+      (ASP.NET-style) — partially addressed by `query_hpp_triple` (a more
+      aggressive split, same mechanism); the ASP.NET-specific comma-join
+      reassembly server behavior itself still isn't separately modeled,
+      since that's server-side behavior this black-box tool can't force
+      either way — §5, §18.
+- [ ] GraphQL alias-batching / introspection-derived evasion-query
+      crafting beyond the existing static GraphQL corpus — open research
+      question, no verified technique found that survived adversarial
+      verification yet — §10, §18.
+- [ ] gRPC/HTTP-2-native and WebSocket post-upgrade FRAME-level blind spots
+      (distinct from the implemented `header_websocket_upgrade`
+      handshake-header mutation) — sourcing is vendor-marketing-only for
+      gRPC, and deeper WebSocket frame-inspection claims did not survive
+      adversarial verification either; deliberately left unimplemented
+      pending firmer evidence, per the project's standing "ground every
+      technique in a disclosed CVE/paper/advisory" rule — §13, §18.
 
 ## License
 

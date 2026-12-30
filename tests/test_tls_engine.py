@@ -52,3 +52,37 @@ def test_make_engine_without_impersonate_returns_plain_engine():
 
     eng = _make_engine(8, 15.0, 0.0, False, None, 1)
     assert isinstance(eng, Engine)
+
+
+def test_client_disables_redirects_like_the_default_engine(monkeypatch):
+    """Regression test (pre-production audit finding): curl_cffi's
+    AsyncSession defaults allow_redirects=True (up to 30 hops), unlike
+    http_engine.Engine's explicit follow_redirects=False. Left at the
+    default, a WAF/CDN that blocks via a redirect (e.g. a 302 to a
+    challenge page) would be silently followed, and ResponseRecord would
+    reflect the FINAL page instead of the actual first-hop response --
+    skewing classify()/block_confidence() specifically under
+    --impersonate. ImpersonateEngine.client() must pass
+    allow_redirects=False explicitly."""
+    import sys
+    import types
+
+    calls = {}
+
+    class _FakeAsyncSession:
+        def __init__(self, **kwargs):
+            calls.update(kwargs)
+
+    fake_curl_cffi = types.ModuleType("curl_cffi")
+    fake_requests = types.ModuleType("curl_cffi.requests")
+    fake_requests.AsyncSession = _FakeAsyncSession
+    fake_curl_cffi.requests = fake_requests
+    monkeypatch.setitem(sys.modules, "curl_cffi", fake_curl_cffi)
+    monkeypatch.setitem(sys.modules, "curl_cffi.requests", fake_requests)
+    sys.modules.pop("waftest.tls_engine", None)
+
+    from waftest.tls_engine import ImpersonateEngine
+
+    eng = ImpersonateEngine(impersonate="chrome124")
+    eng.client({"X-Test": "1"})
+    assert calls.get("allow_redirects") is False

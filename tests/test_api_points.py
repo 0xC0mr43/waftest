@@ -65,7 +65,11 @@ def test_multipart_filename_rfc2231_uses_filename_star():
     req = build_request("GET", "http://t/upload", "evil.php", "multipart_filename_rfc2231", "file")
     body = req["content"].decode()
     assert "filename*=UTF-8''evil.php" in body
-    assert "filename=" not in body.split("filename*=")[0].split("\r\n")[-1] or True
+    # the Content-Disposition line uses ONLY the RFC 2231 extended form —
+    # no legacy filename= on the same line, which is the whole point of
+    # this probe (see CVE-2026-104269/GHSA-5pww-8rfg-9crf in http_engine.py)
+    cd_line = next(line for line in body.split("\r\n") if "Content-Disposition" in line)
+    assert "filename=" not in cd_line.split("filename*=")[0]
     assert "multipart/form-data" in req["headers"]["Content-Type"]
 
 

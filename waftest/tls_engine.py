@@ -112,7 +112,8 @@ class ImpersonateEngine:
                 start = time.monotonic()
                 try:
                     r = await client.request(
-                        timeout=self.timeout, impersonate=self.impersonate, **req
+                        timeout=self.timeout, impersonate=self.impersonate,
+                        allow_redirects=False, **req
                     )
                     body = r.text or ""
                     return ResponseRecord(
@@ -143,4 +144,17 @@ class ImpersonateEngine:
             impersonate=self.impersonate,
             verify=self.verify_tls,
             proxy=self.proxy,
+            # Match http_engine.Engine.client()'s explicit follow_redirects=False:
+            # curl_cffi's AsyncSession defaults allow_redirects=True (up to 30
+            # hops), unlike httpx's Engine. Left at the default, a WAF/CDN that
+            # blocks via a redirect (e.g. a 302 to a CAPTCHA/challenge page)
+            # would be silently followed, so ResponseRecord would reflect the
+            # FINAL page instead of the actual first-hop response -- classify()/
+            # block_confidence() would then judge a different response than
+            # the default engine does for the identical request, specifically
+            # under --impersonate. Set here AND passed per-request in send()
+            # (belt-and-suspenders -- curl_cffi's per-request default is None,
+            # which inherits this session-level value, but pinning both means
+            # this can't regress if that inheritance default ever changes).
+            allow_redirects=False,
         )

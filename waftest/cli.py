@@ -961,11 +961,13 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
         # and legit_cmd's own headline count, so the same run can't report two different
         # "false positive" numbers depending on which code path printed it.
         nfp_total = sum(len(r["legit_run"].confirmed_false_positives) if r["legit_run"] else 0 for _, r in results)
+        ndesync_total = sum(len(r["desync_run"].suspicious_findings) if r.get("desync_run") else 0 for _, r in results)
         console.rule("[bold]Scan complete (all targets)")
         console.print(f"Weakest target: [bold]{worst[0].name}[/] "
                       f"(grade {worst[1]['score_run'].grade}) · "
                       f"{nfind_total} total bypass finding(s)"
-                      + (f" · {nfp_total} total real-traffic false positive(s)" if nfp_total else ""))
+                      + (f" · {nfp_total} total real-traffic false positive(s)" if nfp_total else "")
+                      + (f" · {ndesync_total} total desync suspicious finding(s)" if ndesync_total else ""))
         if (fail_on_bypass and nfind_total) or (fail_on_block and nfp_total):
             sys.exit(1)
         return
@@ -1075,16 +1077,23 @@ def _run_scan_once(t, method, point_list, param, attack_cats, depth, max_chains,
     base_headers = t.headers
     eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, 1)
 
-    console.rule("[bold]1/4 Fingerprint")
+    # Total phase count depends on which optional phases this target's run
+    # actually includes (--legit-file, --desync) -- compute it once so every
+    # phase label uses the SAME, correct denominator instead of a stale
+    # hardcoded one (this used to show "1/4".."4/4" then "5/5" then "6/6"
+    # within the SAME run, which was confusing, not just cosmetic-wrong).
+    total_phases = 4 + bool(t.legit_file) + bool(run_desync)
+
+    console.rule(f"[bold]1/{total_phases} Fingerprint")
     fp = asyncio.run(run_fingerprint(eng, t.target, method, point_list[0], param,
                                      base_headers, not no_wafw00f))
     console.print(f"WAF: [bold]{', '.join(fp.detected) or fp.wafw00f or 'none detected'}[/]")
 
-    console.rule("[bold]2/4 Calibrate")
+    console.rule(f"[bold]2/{total_phases} Calibrate")
     sig, cal = _resolve_signature(eng, t.target, method, point_list[0], param,
                                   base_headers, block_status, block_regex, no_calibrate)
 
-    console.rule("[bold]3/4 Efficacy score")
+    console.rule(f"[bold]3/{total_phases} Efficacy score")
     with console.status("[cyan]Scoring…[/]"):
         score_run = asyncio.run(run_score(
             eng, t.target, attack_cats, sig, method=method, points=point_list,
@@ -1092,7 +1101,7 @@ def _run_scan_once(t, method, point_list, param, attack_cats, depth, max_chains,
         ))
     _print_score(score_run)
 
-    console.rule("[bold]4/4 Bypass discovery")
+    console.rule(f"[bold]4/{total_phases} Bypass discovery")
 
     def progress(category, result):
         console.print(f"  [green]✓[/] {category:<10} "
@@ -1111,7 +1120,7 @@ def _run_scan_once(t, method, point_list, param, attack_cats, depth, max_chains,
 
     legit_run = None
     if t.legit_file:
-        console.rule("[bold]5/5 Legitimate-traffic replay (your real requests)")
+        console.rule(f"[bold]5/{total_phases} Legitimate-traffic replay (your real requests)")
         reqs = load_legit_requests(t.legit_file)
         console.print(f"[bold]Loaded[/] {len(reqs)} real request(s) from {t.legit_file}")
         with console.status("[cyan]Replaying real requests…[/]"):
@@ -1122,7 +1131,8 @@ def _run_scan_once(t, method, point_list, param, attack_cats, depth, max_chains,
     desync_run = None
     if run_desync:
         from .desync import run_desync_probes
-        console.rule("[bold]6/6 HTTP/1.1 desync timing probe (detection-only)")
+        desync_phase_n = 4 + bool(t.legit_file) + 1
+        console.rule(f"[bold]{desync_phase_n}/{total_phases} HTTP/1.1 desync timing probe (detection-only)")
         with console.status("[cyan]Running desync timing probes…[/]"):
             desync_run = run_desync_probes(t.target)
         _print_desync(desync_run)
@@ -1132,16 +1142,30 @@ def _run_scan_once(t, method, point_list, param, attack_cats, depth, max_chains,
 
 
 def _print_multi_scan_summary(results) -> None:
+    any_desync = any(res.get("desync_run") for _, res in results)
     t = Table(title="Multi-target scan comparison")
     t.add_column("target"); t.add_column("WAF"); t.add_column("grade", justify="center")
     t.add_column("false negatives", justify="right"); t.add_column("false positives", justify="right")
+    if any_desync:
+        # Only add this column when at least one target actually ran --desync
+        # -- a user skimming only this roll-up table would otherwise never
+        # see a desync finding at all (it was previously printed inline per
+        # target only, during that target's own run, and easy to scroll past).
+        t.add_column("desync suspicious", justify="right")
     rows = sorted(results, key=lambda tr: tr[1]["score_run"].overall)
     for spec, res in rows:
-        sr, br, lr = res["score_run"], res["bypass_run"], res["legit_run"]
+        sr, br, lr, dr = res["score_run"], res["bypass_run"], res["legit_run"], res.get("desync_run")
         waf = ", ".join(res["fp"].detected) or res["fp"].wafw00f or "unidentified"
         fn = f"{sr.false_negative_count} ({sr.false_negative_rate}%)"
         fp_n = str(len(lr.confirmed_false_positives)) if lr else "n/a"
-        t.add_row(spec.name, waf, sr.grade, fn, fp_n)
+        row = [spec.name, waf, sr.grade, fn, fp_n]
+        if any_desync:
+            if dr is None:
+                row.append("n/a")
+            else:
+                n = len(dr.suspicious_findings)
+                row.append(f"[red]{n}[/]" if n else "0")
+        t.add_row(*row)
     console.print(t)
 
 

@@ -1611,8 +1611,78 @@ re-derive it from scratch):**
 test files: `tests/test_har_loader.py` (9), `tests/test_tls_engine.py`
 (3). Extended: `tests/test_api_points.py` (+4, the new injection points),
 `tests/test_adaptive.py` (+2, the oracle-guided fitness function),
-`tests/test_report.py` (+2, the scan `desync=` kwarg). Packaging not
-re-verified this pass (same pip/build-env limitation noted in prior
-passes — no reason to expect it's newly broken by this pass's additions,
-all plain `.py` modules under the existing `waftest` package plus one new
-optional extras group in `pyproject.toml`).
+`tests/test_report.py` (+2, the scan `desync=` kwarg). Packaging
+VERIFIED this pass (`python -m build --wheel` succeeded; both
+`har_loader.py` and `tls_engine.py` confirmed present in the built
+wheel) — the pip/build-env issue that blocked verification in the
+ninth-through-eleventh passes did not recur.
+
+### 19.1 Immediate follow-up: pre-production audit of this pass's own commit (`13e2f11`) — 2026-12-30
+
+Ran a dedicated read-only audit subagent specifically against this pass's
+diff before calling it final (user asked to "review the whole code base
+one last time to finalize everything"). Found and fixed one real bug plus
+three minor/cosmetic issues; nothing else survived scrutiny (the new
+injection points' `method`/`url`/`headers` wiring, the `anomaly_header`/
+`adaptive_budget` parameter threading, and the false-positive-counting
+consistency were all specifically checked and confirmed correct, matching
+this project's documented history of exactly these bug classes).
+
+**Fixed:**
+
+1. **[High] `--impersonate` silently followed redirects, unlike the
+   default engine.** `tls_engine.py`'s `ImpersonateEngine.client()`
+   constructed `curl_cffi.requests.AsyncSession(...)` with no
+   `allow_redirects` override — confirmed against curl_cffi's actual
+   source that this defaults to `True` (up to 30 hops), unlike
+   `http_engine.Engine.client()`'s explicit `follow_redirects=False`. Net
+   effect: with `--impersonate` active, a WAF/CDN that blocks via a
+   redirect (e.g. a 302 to a CAPTCHA/challenge page — common with
+   Cloudflare-style setups) got silently followed, and `ResponseRecord`
+   reflected the FINAL page's status/body/headers instead of the actual
+   first-hop response that every other engine path judges — `classify()`/
+   `block_confidence()` would then be judging a completely different
+   response, specifically and only under `--impersonate`, which could
+   flip BLOCKED/PASSED verdicts and skew bypass-finding counts. This
+   directly undermined the feature's own stated premise (its docstring
+   and the README both say `--impersonate` changes ONLY the TLS
+   fingerprint) — redirect-following was a second, uncontrolled variable
+   differing silently between engines. Fixed: `allow_redirects=False`
+   now passed both at session construction (`client()`) and per-request
+   (`send()`'s `client.request()` call), matching `Engine`'s behavior.
+   New regression test (`tests/test_tls_engine.py`, mocks the curl_cffi
+   module to assert the kwarg is actually passed, since the real
+   dependency isn't installed by default).
+2. **[Low] Dead assertion in a new test** — `tests/test_api_points.py`'s
+   `multipart_filename_rfc2231` test had a trailing `or True` that made
+   the assertion always pass regardless of its left-hand side, so it
+   never actually verified what it claimed to (that no legacy
+   `filename=` appears on the same Content-Disposition line before the
+   RFC 2231 `filename*=` form). Harmless as shipped — `http_engine.py`
+   itself never emitted `filename=` there — but dead test code giving
+   false confidence. Fixed to actually extract and check the
+   Content-Disposition line.
+3. **[Low/cosmetic] Scan phase counters were stale/inconsistent.**
+   `_run_scan_once` printed hardcoded `"1/4"`.."4/4"` then `"5/5"` (legit)
+   then `"6/6"` (desync) within the SAME run — three different
+   denominators depending on which optional phases were active. Fixed:
+   `total_phases` is now computed once from which optional phases this
+   target's run actually includes, and every phase label uses that same,
+   correct denominator.
+4. **[Low] Multi-target `scan --targets-file` summary omitted desync
+   entirely from its roll-up views** even though `write_multi_scan_json`/
+   per-target HTML reports already included it and single-target scan's
+   summary line did too — a user skimming only the final comparison table
+   would miss desync findings unless they scrolled back through each
+   target's inline output. Fixed: `_print_multi_scan_summary` now adds a
+   "desync suspicious" column (only when at least one target actually ran
+   `--desync`, so it adds no noise to a run that never uses the flag), and
+   the "Scan complete (all targets)" summary line now includes a total
+   desync-suspicious-finding count alongside the existing bypass/false-
+   positive totals.
+
+**Live-verified after fixing:** re-ran `scan --desync
+--i-understand-the-desync-risk` against `examples/mock_waf_server.py` —
+phase labels now consistently read `"1/5".."5/5"` (was a mix of `/4`,
+`/5`, `/6` before the fix). Full test suite: 205 -> 206 passing. Packaging
+re-verified clean after the fixes too.

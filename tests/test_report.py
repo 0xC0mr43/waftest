@@ -4,6 +4,7 @@ write_method_sweep_html)."""
 import json
 
 from waftest.bypass import BypassRun, CategoryResult, Finding
+from waftest.desync import DesyncProbeResult, DesyncRun
 from waftest.report import (
     write_html,
     write_method_sweep_html,
@@ -11,6 +12,7 @@ from waftest.report import (
     write_sarif,
     write_sarif_multi,
     write_scan_html,
+    write_scan_json,
 )
 from waftest.score import BenignScore, CategoryScore, ScoreRun
 
@@ -112,3 +114,35 @@ def test_write_scan_html_includes_executive_summary_and_evidence_urls(tmp_path):
     assert "http://t/x?q=x" in text  # false-negative evidence URL
     assert "http://t/x?q=legit" in text  # false-positive evidence URL
     assert "http://t/x?q=%3Cscript%3E" in text  # bypass finding URL
+
+
+def test_scan_desync_phase_appears_in_json_and_html_when_present(tmp_path):
+    bypass_run = _run(url="http://t/x?q=%3Cscript%3E")
+    desync_run = DesyncRun(target="http://t/x", baseline_ms=50.0, read_timeout_s=5.0, results=[
+        DesyncProbeResult(name="CL.TE basic", technique="CL.TE", description="d",
+                          elapsed_ms=4900.0, timed_out=True),
+        DesyncProbeResult(name="TE.CL basic", technique="TE.CL", description="d",
+                          elapsed_ms=40.0, timed_out=False),
+    ])
+    assert len(desync_run.suspicious_findings) == 1
+
+    json_path = str(tmp_path / "scan.json")
+    write_scan_json(json_path, {"target": "http://t/x"}, bypass=bypass_run, desync=desync_run)
+    doc = json.loads(open(json_path, encoding="utf-8").read())
+    assert doc["desync"]["suspicious_count"] == 1
+
+    html_path = str(tmp_path / "scan.html")
+    write_scan_html(html_path, {"target": "http://t/x"}, bypass=bypass_run, desync=desync_run)
+    text = open(html_path, encoding="utf-8").read()
+    assert "desync" in text.lower()
+    assert "SUSPICIOUS" in text
+
+
+def test_scan_html_json_omit_desync_section_when_not_run(tmp_path):
+    """Back-compat: desync defaults to None and must change nothing for a
+    scan that never ran it."""
+    bypass_run = _run()
+    json_path = str(tmp_path / "scan.json")
+    write_scan_json(json_path, {"target": "http://t/x"}, bypass=bypass_run)
+    doc = json.loads(open(json_path, encoding="utf-8").read())
+    assert "desync" not in doc

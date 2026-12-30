@@ -39,15 +39,40 @@ from .mutate.chains import MutationChain
 from .mutate.encoders import ENCODERS
 
 
-def _fitness(resp: ResponseRecord, sig: BlockSignature) -> float:
+def _fitness(resp: ResponseRecord, sig: BlockSignature, anomaly_header: Optional[str] = None) -> float:
     """Higher = more promising. The caller checks PASSED separately and
     stops immediately on it; this only ranks still-blocked/unresolved
-    candidates against each other so breeding has a signal to climb."""
+    candidates against each other so breeding has a signal to climb.
+
+    When *anomaly_header* is given (``--target-modsecurity``/
+    ``--anomaly-header``), a lower anomaly score is a direct, far stronger
+    fitness oracle than the body-length-deviation proxy below — this is the
+    one case where a true ModSec-AdvLearn-style (arXiv:2308.04964, IEEE TIFS
+    2025) oracle-guided search applies cleanly to a black-box engagement: a
+    self-hosted ModSecurity/CRS target configured to echo its own
+    `tx.anomaly_score` back in a response header (e.g. via a debug/logging
+    rule the target owner adds for this purpose). Without that header this
+    falls back to the same baseline-deviation heuristic as before."""
     v = classify(resp, sig)
     if v == Verdict.PASSED:
         return 1.0
     if v == Verdict.UNRESOLVED or resp.error:
         return -1.0  # likely a wasted request (timeout/transport error) — discourage repeating
+    if anomaly_header:
+        raw = resp.headers.get(anomaly_header.lower())
+        if raw is not None:
+            try:
+                score = float(raw)
+            except (TypeError, ValueError):
+                score = None
+            if score is not None:
+                # Lower anomaly score = closer to the pass threshold = more
+                # promising. Normalize into (0, 1) without needing to know
+                # the target's configured threshold (typically 5): any
+                # monotonic decreasing function works since only the
+                # RELATIVE ranking across this generation's population
+                # matters, never an absolute score.
+                return 1.0 / (1.0 + max(score, 0.0))
     if sig.baseline_len:
         return min(1.0, abs(resp.body_len - sig.baseline_len) / max(sig.baseline_len, 1))
     return 0.0
@@ -115,6 +140,7 @@ async def adaptive_search(
     population_size: int = 6,
     generations: int = 6,
     seed: Optional[int] = None,
+    anomaly_header: Optional[str] = None,
 ) -> Optional[AdaptiveResult]:
     """Bounded local search for a bypass of *payload* at *point*. Returns
     None only if *budget*/*tnames* leaves nothing to try; otherwise an
@@ -146,7 +172,7 @@ async def adaptive_search(
             if classify(resp, sig) == Verdict.PASSED:
                 return AdaptiveResult(chain=chain, sent=sent, resp=resp, requests_used=used,
                                       found=True, url=req_url, method=req_method)
-            scored.append((_fitness(resp, sig), chain, sent, resp, req_url, req_method))
+            scored.append((_fitness(resp, sig, anomaly_header), chain, sent, resp, req_url, req_method))
         ranked = sorted(scored + ranked, key=lambda t: t[0], reverse=True)[:population_size]
         if used >= budget or not ranked:
             break

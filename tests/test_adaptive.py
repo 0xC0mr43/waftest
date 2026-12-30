@@ -8,7 +8,7 @@ import asyncio
 
 import pytest
 
-from waftest.adaptive import AdaptiveResult, _crossover, _mutate_chain, adaptive_search
+from waftest.adaptive import AdaptiveResult, _crossover, _fitness, _mutate_chain, adaptive_search
 from waftest.classify import BlockSignature
 from waftest.http_engine import ResponseRecord
 from waftest.mutate.chains import MutationChain
@@ -92,6 +92,26 @@ def test_adaptive_search_returns_none_with_no_transforms():
         sig=_sig(), tnames=[], budget=20,
     ))
     assert outcome is None
+
+
+def test_fitness_prefers_lower_anomaly_score_when_header_present():
+    sig = _sig()
+    low_score_resp = ResponseRecord(status=403, body_len=10, body_snippet="blocked", elapsed_ms=1.0,
+                                    headers={"x-modsecurity-anomaly-score": "2"})
+    high_score_resp = ResponseRecord(status=403, body_len=10, body_snippet="blocked", elapsed_ms=1.0,
+                                     headers={"x-modsecurity-anomaly-score": "8"})
+    low = _fitness(low_score_resp, sig, anomaly_header="X-ModSecurity-Anomaly-Score")
+    high = _fitness(high_score_resp, sig, anomaly_header="X-ModSecurity-Anomaly-Score")
+    assert low > high
+
+
+def test_fitness_falls_back_to_baseline_deviation_without_oracle_header():
+    sig = _sig()
+    resp = ResponseRecord(status=403, body_len=50, body_snippet="x", elapsed_ms=1.0, headers={})
+    # no anomaly header present even though one was requested -> falls back,
+    # must not raise and must not be the PASSED/-1 special cases
+    v = _fitness(resp, sig, anomaly_header="X-ModSecurity-Anomaly-Score")
+    assert 0.0 <= v <= 1.0
 
 
 def test_crossover_combines_parent_transforms():

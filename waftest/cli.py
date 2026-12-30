@@ -96,7 +96,13 @@ INTERNAL_IP_SPOOF_HEADERS = {
 }
 
 
-def _make_engine(workers, timeout, rate_delay, insecure, proxy, retries) -> Engine:
+def _make_engine(workers, timeout, rate_delay, insecure, proxy, retries, impersonate=None):
+    if impersonate:
+        from .tls_engine import ImpersonateEngine
+        return ImpersonateEngine(
+            impersonate=impersonate, workers=workers, timeout=timeout,
+            rate_delay=rate_delay, verify_tls=not insecure, proxy=proxy, retries=retries,
+        )
     return Engine(
         workers=workers, timeout=timeout, rate_delay=rate_delay,
         verify_tls=not insecure, proxy=proxy, retries=retries,
@@ -309,11 +315,30 @@ def _print_calibration(cal) -> None:
                    "a much smaller budget-capped analogue, not a reimplementation of any "
                    "of those papers' ML/RL methods. Costs real extra requests — start "
                    "small (e.g. 20-40) and combine with --limit on a first try.")
+@click.option("--target-modsecurity", "target_modsecurity", is_flag=True,
+              help="Opt-in ModSec-AdvLearn-style (arXiv:2308.04964) oracle-guided mode for "
+                   "--adaptive-budget: ONLY makes sense against a self-hosted ModSecurity/"
+                   "CRS target you've configured to echo its own tx.anomaly_score in a "
+                   "response header (see --anomaly-header) — never a generic black-box "
+                   "signal. Not the default; without an oracle header present, adaptive "
+                   "search silently falls back to its usual body-length-deviation proxy.")
+@click.option("--anomaly-header", default="X-ModSecurity-Anomaly-Score",
+              help="Response header name carrying the self-hosted target's ModSecurity "
+                   "anomaly score, used only when --target-modsecurity is set and "
+                   "--adaptive-budget > 0.")
+@click.option("--impersonate", default=None,
+              help="Match a real browser's TLS/JA3-JA4 fingerprint (e.g. chrome124, "
+                   "safari17_0, firefox135) for the WHOLE run via curl_cffi, instead of "
+                   "Python's default OpenSSL fingerprint. UA/IP rotation alone never "
+                   "changes JA4 (arXiv:2602.09606) — most useful with --bot, to tell "
+                   "'blocked by UA string' apart from 'blocked despite a legit browser "
+                   "TLS fingerprint'. Requires the optional curl_cffi dependency: "
+                   "pip install waftest[impersonate].")
 def bypass_cmd(target, method, methods, categories, points, api, bot, param, headers, depth, encoders_opt,
                max_chains, limit, all_chains, max_requests, workers, rate_delay, timeout,
                retries, insecure, proxy, block_status, block_regex, no_calibrate,
                json_out, html_out, sarif_out, authorize, fail_on_bypass, learn, stats_file, oversize,
-               spoof_internal_ip, adaptive_budget):
+               spoof_internal_ip, adaptive_budget, target_modsecurity, anomaly_header, impersonate):
     from .bypass import run_bypass  # local import keeps 'list' fast
     from . import report as report_mod
 
@@ -342,7 +367,12 @@ def bypass_cmd(target, method, methods, categories, points, api, bot, param, hea
 
     method_list = [m.strip().upper() for m in methods.split(",") if m.strip()] if methods else [method.upper()]
 
-    eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, retries)
+    try:
+        eng = _make_engine(workers, timeout, rate_delay, insecure, proxy, retries, impersonate)
+    except RuntimeError as e:  # curl_cffi not installed
+        raise click.UsageError(str(e))
+    if impersonate:
+        console.print(f"[dim]TLS/JA3-JA4 impersonation active: {impersonate} (via curl_cffi).[/]")
 
     console.print(f"[bold]Testing[/] {target} :: categories={cats} points={point_list} "
                   f"methods={method_list} depth={depth}")
@@ -373,6 +403,7 @@ def bypass_cmd(target, method, methods, categories, points, api, bot, param, hea
                 learn=learn, stats_path=stats_file,
                 extra_transforms=OVERSIZE_TRANSFORMS if oversize else None,
                 adaptive_budget=adaptive_budget,
+                anomaly_header=anomaly_header if target_modsecurity else None,
             ))
         _print_summary(run)
         runs_by_method[m] = run
@@ -834,10 +865,22 @@ def score_cmd(target, method, categories, points, api, bot, param, headers, enco
                    "X-Originating-IP: 127.0.0.1 to every request (every target, if "
                    "--targets-file) — tests whether rules relax for traffic claiming "
                    "to be internal. Run once with and once without and diff.")
+@click.option("--desync", "run_desync", is_flag=True,
+              help="Also run the detection-only HTTP/1.1 desync timing probe (see "
+                   "'waftest desync --help') as an extra phase of this scan, folded in "
+                   "with its own extra consent requirement (--i-understand-the-desync-risk, "
+                   "below) rather than scan's single --authorize ack — unlike every other "
+                   "phase, a true positive here can affect OTHER users' traffic on a shared "
+                   "backend connection, so it stays opt-in and separately acknowledged even "
+                   "inside a combined scan. Off by default; use the standalone 'waftest "
+                   "desync' command if you only want this check.")
+@click.option("--i-understand-the-desync-risk", "desync_ack", is_flag=True,
+              help="Required together with --desync (see its help).")
 def scan_cmd(target, method, categories, points, api, bot, param, headers, depth, limit, max_chains,
              workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
              no_calibrate, no_wafw00f, legit_file, oversize, targets_file, json_out, html_out,
-             sarif_out, authorize, fail_on_bypass, fail_on_block, spoof_internal_ip):
+             sarif_out, authorize, fail_on_bypass, fail_on_block, spoof_internal_ip,
+             run_desync, desync_ack):
     from .legit import load_legit_requests
     from . import report as report_mod
     from .targets import TargetSpec, load_targets
@@ -859,6 +902,14 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
     for t in target_specs:
         _require_authorization(t.target, authorize)
         authorize = True  # one ack covers every subsequent target in this run
+
+    if run_desync and not desync_ack:
+        raise click.UsageError(
+            "--desync also requires --i-understand-the-desync-risk: unlike every other "
+            "scan phase, a true-positive desync finding can affect OTHER users' traffic "
+            "on a shared front-end/backend connection, not just this test's own request. "
+            "See 'waftest desync --help'."
+        )
 
     if bot:
         point_list = ["useragent"]
@@ -883,6 +934,7 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
             t, method, point_list, param, attack_cats, depth, max_chains, limit,
             workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
             no_calibrate, no_wafw00f, oversize, load_legit_requests,
+            run_desync=run_desync,
         )
         results.append((t, res))
 
@@ -900,7 +952,7 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
                         "target": t.target, "depth": depth, "version": __version__}
                 report_mod.write_scan_html(path, meta, fingerprint=res["fp"], calibration=res["cal"],
                                            score=res["score_run"], bypass=res["bypass_run"],
-                                           legit=res["legit_run"])
+                                           legit=res["legit_run"], desync=res.get("desync_run"))
             console.print(f"[green]HTML reports:[/] {base}.<target-name>{ext or '.html'}")
         worst = min(results, key=lambda tr: tr[1]["score_run"].overall)
         nfind_total = sum(len(r["bypass_run"].all_findings) for _, r in results)
@@ -919,17 +971,20 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
         return
 
     t, res = results[0]
-    fp, cal, score_run, bypass_run, legit_run = (
-        res["fp"], res["cal"], res["score_run"], res["bypass_run"], res["legit_run"])
+    fp, cal, score_run, bypass_run, legit_run, desync_run = (
+        res["fp"], res["cal"], res["score_run"], res["bypass_run"], res["legit_run"],
+        res.get("desync_run"))
     meta = {"method": method, "headers": t.headers, "verify_tls": not insecure,
             "target": t.target, "depth": depth, "version": __version__}
     if json_out:
         report_mod.write_scan_json(json_out, meta, fingerprint=fp, calibration=cal,
-                                   score=score_run, bypass=bypass_run, legit=legit_run)
+                                   score=score_run, bypass=bypass_run, legit=legit_run,
+                                   desync=desync_run)
         console.print(f"[green]JSON report:[/] {json_out}")
     if html_out:
         report_mod.write_scan_html(html_out, meta, fingerprint=fp, calibration=cal,
-                                   score=score_run, bypass=bypass_run, legit=legit_run)
+                                   score=score_run, bypass=bypass_run, legit=legit_run,
+                                   desync=desync_run)
         console.print(f"[green]HTML report:[/] {html_out}")
     if sarif_out:
         report_mod.write_sarif(bypass_run, sarif_out, meta)
@@ -941,7 +996,9 @@ def scan_cmd(target, method, categories, points, api, bot, param, headers, depth
     console.print(f"WAF grade [bold]{score_run.grade}[/] ({score_run.overall}%) · "
                   f"{nfind} bypass finding(s) · "
                   f"{fp.detected[0] if fp.detected else 'WAF unidentified'}"
-                  + (f" · {nfp} real-traffic false positive(s)" if legit_run else ""))
+                  + (f" · {nfp} real-traffic false positive(s)" if legit_run else "")
+                  + (f" · {len(desync_run.suspicious_findings)} desync suspicious finding(s)"
+                     if desync_run else ""))
     if (fail_on_bypass and nfind) or (fail_on_block and nfp):
         sys.exit(1)
 
@@ -1005,10 +1062,12 @@ def diff_cmd(old_report, new_report, json_out, fail_on_regression):
 
 def _run_scan_once(t, method, point_list, param, attack_cats, depth, max_chains, limit,
                    workers, rate_delay, timeout, insecure, proxy, block_status, block_regex,
-                   no_calibrate, no_wafw00f, oversize, load_legit_requests):
+                   no_calibrate, no_wafw00f, oversize, load_legit_requests,
+                   run_desync: bool = False):
     """Run the fingerprint -> calibrate -> score -> bypass -> (optional) legit
-    pipeline once, against one TargetSpec. Shared by single-target and
-    --targets-file scan runs so both paths behave identically per target."""
+    -> (optional) desync pipeline once, against one TargetSpec. Shared by
+    single-target and --targets-file scan runs so both paths behave
+    identically per target."""
     from .bypass import run_bypass
     from .legit import run_legit
     from .score import run_score
@@ -1060,7 +1119,16 @@ def _run_scan_once(t, method, point_list, param, attack_cats, depth, max_chains,
                                               base_headers=base_headers, source_file=t.legit_file))
         _print_legit(legit_run)
 
-    return {"fp": fp, "cal": cal, "score_run": score_run, "bypass_run": bypass_run, "legit_run": legit_run}
+    desync_run = None
+    if run_desync:
+        from .desync import run_desync_probes
+        console.rule("[bold]6/6 HTTP/1.1 desync timing probe (detection-only)")
+        with console.status("[cyan]Running desync timing probes…[/]"):
+            desync_run = run_desync_probes(t.target)
+        _print_desync(desync_run)
+
+    return {"fp": fp, "cal": cal, "score_run": score_run, "bypass_run": bypass_run,
+            "legit_run": legit_run, "desync_run": desync_run}
 
 
 def _print_multi_scan_summary(results) -> None:

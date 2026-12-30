@@ -136,6 +136,7 @@ async def _handle_payload_point(
     engine, client, method, url, payload, point, param, base_headers, sig,
     category, chains, first_only, counter, result: CategoryResult, lock: asyncio.Lock,
     stats: Optional[Dict[str, Dict[str, int]]] = None, adaptive_budget: int = 0,
+    anomaly_header: Optional[str] = None,
 ):
     # 1. Baseline: does the WAF block this payload raw at this point?
     # NOTE: build_request can silently upgrade GET -> POST for body-shaped
@@ -208,7 +209,7 @@ async def _handle_payload_point(
         tnames = _transforms_for(category)
         outcome = await adaptive_search(
             engine, client, method, url, payload, point, param, base_headers, sig,
-            tnames, budget=adaptive_budget,
+            tnames, budget=adaptive_budget, anomaly_header=anomaly_header,
         )
         counter.n += outcome.requests_used if outcome else 0
         if outcome and outcome.found:
@@ -246,6 +247,7 @@ async def run_bypass(
     stats_path: str = DEFAULT_STATS_PATH,
     extra_transforms: Optional[List[str]] = None,
     adaptive_budget: int = 0,
+    anomaly_header: Optional[str] = None,
 ) -> BypassRun:
     points = points or ["query", "body_json"]
     run = BypassRun(target=target, signature_summary=sig.to_dict())
@@ -276,7 +278,7 @@ async def run_bypass(
                     tasks.append(_handle_payload_point(
                         engine, client, method, url(target), payload, point, param,
                         base_headers, sig, category, chains, first_only, counter,
-                        result, lock, stats, adaptive_budget,
+                        result, lock, stats, adaptive_budget, anomaly_header,
                     ))
             await asyncio.gather(*tasks)
 

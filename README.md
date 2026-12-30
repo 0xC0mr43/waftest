@@ -25,12 +25,12 @@ copy-pasteable `curl` to reproduce it, so your team can fix the rule.
 | Auto-learns target's block signature | ✅ | manual | — | ❌ | ❌ |
 | Efficacy scoring (grade A–F) | ✅ | ✅ | ❌ | ❌ | ❌ |
 | **Mutation-chain bypass discovery** | ✅ | ❌ | ❌ | partial | SQLi-only |
-| Many injection points | ✅ (14, incl. API) | ✅ | — | few | query/body |
+| Many injection points | ✅ (32, incl. API) | ✅ | — | few | query/body |
 | API testing (JSON/XML/SOAP/GraphQL/multipart) | ✅ | partial | ❌ | ❌ | ❌ |
 | Per-finding curl repro | ✅ | ❌ | — | ❌ | ❌ |
 | JSON / HTML report | ✅ | ✅ | ❌ | ❌ | ❌ |
 | CI gating (`--fail-on-bypass`) | ✅ | partial | ❌ | ❌ | ❌ |
-| **Replays YOUR real traffic for false positives** | ✅ (`legit`, + Postman import) | ❌ (synthetic only) | ❌ | ❌ | ❌ |
+| **Replays YOUR real traffic for false positives** | ✅ (`legit`, + Postman/HAR import) | ❌ (synthetic only) | ❌ | ❌ | ❌ |
 | HTTP/1.1 desync / request-smuggling detection | ✅ (`desync`, timing-only) | ❌ | ❌ | ❌ | ❌ |
 
 ## Install
@@ -419,6 +419,61 @@ penetration-test engagement. See
 full research background and why the exploit-confirming "canary" technique
 is deliberately excluded from this tool.
 
+`scan` can also run this as an optional 6th phase — same consent model
+(both `--desync` and `--i-understand-the-desync-risk` are required
+together), folded into the one combined JSON/HTML report:
+
+```bash
+waftest scan --target https://app.example.com/ --authorize \
+    --desync --i-understand-the-desync-risk --html scan.html --json scan.json
+```
+
+## TLS/JA3-JA4 fingerprint impersonation (`--impersonate`)
+
+UA-string and IP rotation alone never change a request's JA3/JA4
+fingerprint — it's computed purely from the TLS Client Hello, before any
+HTTP-layer byte is even sent (confirmed by arXiv:2602.09606, Feb 2026). A
+WAF/bot-mitigation product that fingerprints TLS can tell Python's default
+OpenSSL stack apart from a real browser even when every header claims to
+be one. `--impersonate` (on `bypass`) swaps the transport for
+[curl_cffi](https://github.com/lexiforest/curl_cffi) — an **optional**
+dependency (`pip install waftest[impersonate]`) — so the whole run's TLS
+fingerprint matches a real browser:
+
+```bash
+pip install waftest[impersonate]
+waftest bypass --target https://app.example.com/ --authorize --bot \
+    --impersonate chrome124
+```
+
+Most useful with `--bot`: it's the only way to tell "blocked by User-Agent
+string" apart from "blocked despite a legitimate browser TLS fingerprint."
+Without the optional dependency installed, `--impersonate` fails with a
+clear message telling you to install it — every other command and flag is
+completely unaffected either way.
+
+## Oracle-guided adaptive search against a self-hosted ModSecurity/CRS target (`--target-modsecurity`)
+
+`--adaptive-budget`'s bounded genetic-algorithm-style search (below) by
+default ranks candidates by how far a still-blocked response's body length
+deviates from the known block-page baseline — a reasonable black-box
+proxy, but a much weaker signal than a real anomaly score. If you're
+testing a **self-hosted** ModSecurity/CRS deployment you control, and can
+add a debug/logging rule that echoes `tx.anomaly_score` back in a response
+header, `--target-modsecurity` switches the adaptive search's fitness
+function to use that score directly — a true oracle-guided search in the
+spirit of ModSec-AdvLearn (arXiv:2308.04964), rather than a proxy for one:
+
+```bash
+waftest bypass --target https://your-modsec-host/search --authorize \
+    --adaptive-budget 60 --target-modsecurity \
+    --anomaly-header X-ModSecurity-Anomaly-Score
+```
+
+This is deliberately **not** the default and doesn't apply to a generic
+black-box target — without the header present, the search silently falls
+back to the usual body-length-deviation proxy, so it's always safe to try.
+
 ## Guided mutation search (learns which bypasses work, gets faster over time)
 
 Blind enumeration re-tries the same handful of generically-effective
@@ -514,11 +569,12 @@ waftest legit --file my_real_requests.yaml --target https://staging.yourapp.com 
 | Postman Collection v2 export | Auto-detected; folders flattened, `raw` JSON and `urlencoded`/`formdata` bodies converted automatically |
 | **OpenAPI 3.x / Swagger 2.0 spec** (JSON or YAML) | Auto-detected by the `openapi`/`swagger` key. One concrete request per operation — path params substituted, required query params included, a type-driven dummy JSON body built from the schema, placeholder auth headers synthesized from any declared security scheme |
 | **`.xlsx` API inventory spreadsheet** | Flexible column names (`name`, `method`, `url`, `headers`, `body`/`json`, `description`) — only `url` is required |
+| **`.har`** (browser DevTools Network-tab export, or any HAR-producing proxy) | Auto-detected by extension or the HAR 1.2 `log`/`entries` shape. Hop-by-hop/connection headers (`Host`, `Content-Length`, `:method`, …) are stripped; JSON `postData` is parsed into `json_body`, form `params` into `data` |
 
-Building the file from your own real traffic (a Postman export, your
-existing OpenAPI docs, an Excel API inventory, your e2e-test fixtures, or a
-HAR-to-Postman conversion) is what makes this check trustworthy for *your*
-environment specifically, not a generic guess.
+Building the file from your own real traffic (a Postman export, a `.har`
+export straight from your browser's DevTools, your existing OpenAPI docs,
+an Excel API inventory, or your e2e-test fixtures) is what makes this check
+trustworthy for *your* environment specifically, not a generic guess.
 
 `scan` can run this as an optional 5th phase: add `--legit-file my_real_requests.yaml`
 (any format above) to fold the real-traffic check into the single combined
@@ -741,33 +797,75 @@ rollback plan per AWS Well-Architected OPS06-BP01):
       its own consent gate) — researched, design sketched, not yet built
       (§6.2 — deliberately deferred: different trust model than the rest of
       the tool).
-- [ ] TLS/JA3-JA4 fingerprint impersonation for `--bot` testing (`curl_cffi`
-      or a uTLS-based library) — reconfirmed with a fresh 2026 primary
-      source showing WAF-side JA4 fingerprinting resists simple UA/IP
-      rotation; see §18.6.
+- [x] **TLS/JA3-JA4 fingerprint impersonation** (`--impersonate` on `bypass`,
+      optional `curl_cffi` dependency — `pip install waftest[impersonate]`):
+      matches a real browser's TLS Client Hello so `--bot` testing can tell
+      "blocked by UA string" apart from "blocked despite a legit browser
+      TLS fingerprint" — confirmed need per §18.6 (arXiv:2602.09606: JA4
+      resists UA/IP rotation since it's computed purely at the TLS layer).
+      Live-verified end-to-end against the mock WAF and against httpbin.org.
+      Degrades to a clear `UsageError` (not a crash) when the optional
+      dependency isn't installed — see §19.
+- [x] **ModSec-AdvLearn-style oracle-guided fitness for `--adaptive-budget`**
+      (`--target-modsecurity`/`--anomaly-header`): when a self-hosted
+      ModSecurity/CRS target is configured to echo its own
+      `tx.anomaly_score` in a response header, the adaptive search's
+      fitness function uses it directly instead of the body-length-
+      deviation proxy — the one case where a true oracle-guided search
+      (arXiv:2308.04964) applies cleanly to this tool's black-box design.
+      Falls back to the existing proxy automatically when the header is
+      absent — see §19.
+- [x] HAR file import for `legit` (alongside Postman, OpenAPI, and Excel) —
+      `waftest legit --file session.har`, auto-detected by extension or
+      the HAR 1.2 `log`/`entries` shape — see §19.
+- [x] **`scan --desync`**: the `desync` command's detection-only HTTP/1.1
+      timing probe is now also available as an optional 6th phase of
+      `scan`, with its own separate `--i-understand-the-desync-risk`
+      acknowledgement folded in (kept distinct from `scan`'s single
+      `--authorize`, since a true positive here can affect OTHER users'
+      traffic) — resolves the resume-point decision from the 2026-12-27
+      session; the standalone `desync` command remains available and
+      unchanged — see §19.
+- [x] **Four newly-confirmed protocol-level injection points**
+      (`multipart_filename_rfc2231` — CVE-2026-104269/GHSA-5pww-8rfg-9crf;
+      `multipart_crlf_nonfile` — CVE-2026-52747; `header_websocket_upgrade`
+      — a caddy-waf maintainer's Dec 2026 issue; `query_hpp_triple` — a
+      more-aggressive 3-way HPP split per the Ethiack 2026 mechanism) —
+      see §19.
+- [ ] Raw-request / multipart / XML body placeholders for `legit` — on
+      review this is largely already covered: `LegitRequest.content`
+      (raw bytes/XML/SOAP) and `.files` (multipart) are already supported
+      generically by every loader; no further change identified as needed.
 - [ ] Latency/timing-based DoS-amplification signal (GraphQL complexity, §3.3).
-- [ ] Raw-request / multipart / XML body placeholders.
-- [ ] HAR file import for `legit` (alongside Postman, OpenAPI, and Excel).
 - [ ] HTTP/2-native desync (H2.CL/H2.TE) — requires an HTTP/2 frame-level
       client; researched but deliberately deferred — see §9.6 and §18.1
-      (fresh 2026 sourcing, real-world confirmed cases).
+      (fresh 2026 sourcing, real-world confirmed cases). STILL deferred
+      this pass: no Python library makes raw HTTP/2 frame-level control a
+      reasonably-scoped addition, and the lift is the same big one
+      documented in §18.1, not newly reduced by anything found this pass.
 - [ ] HTTP/3 (QUIC) desync — newly identified gap, needs a QUIC-capable
-      client library (e.g. `aioquic`); see §18.2.
-- [ ] Multipart `filename=`/`filename*=` dual Content-Disposition trick
-      and CRLF-in-field-value smuggling — newly identified, cheapest of
-      the new protocol-level gaps (a new multipart mutation, no new
-      protocol layer); see §18.3.
+      client library (e.g. `aioquic`); see §18.2. STILL deferred this
+      pass for the same new-protocol-layer reason as HTTP/2 desync above.
 - [ ] HTTP Parameter Pollution + server-side comma-join reassembly
-      (ASP.NET-style) — newly identified; see §18.5.
-- [ ] WebSocket-passthrough bypass via client-controlled `Connection`/
-      `Upgrade` headers on a non-WebSocket request — newly identified,
-      cheap to add as a new mutation; see §18.7.
+      (ASP.NET-style) — see §18.5. Partially addressed this pass by
+      `query_hpp_triple` (a more aggressive split, same mechanism); the
+      ASP.NET-specific comma-join reassembly server behavior itself still
+      isn't separately modeled, since that's server-side reassembly
+      behavior this black-box tool can't force either way — the value is
+      already captured by sending the more-aggressive split and seeing if
+      more bypasses result.
 - [ ] GraphQL alias-batching / introspection-derived evasion-query
       crafting beyond the existing static GraphQL corpus — open research
       question, no verified 2025-2026 technique found yet; see §18
-      open questions.
-- [ ] gRPC post-upgrade WAF-inspection blind spots — open research
-      question, unresearched; see §18 open questions.
+      open questions. Re-checked this pass — still no verified technique.
+- [ ] gRPC/HTTP-2-native and WebSocket post-upgrade FRAME-level blind spots
+      (distinct from the now-implemented `header_websocket_upgrade`
+      handshake-header mutation above) — re-checked this pass, sourcing is
+      STILL vendor-marketing-only for gRPC and the deeper WebSocket
+      frame-inspection claims did not survive verification last pass
+      either (§18, "explicitly refuted/unconfirmed"); deliberately left
+      unimplemented pending firmer evidence, per the project's standing
+      "ground every technique in a disclosed CVE/paper/advisory" rule.
 
 ## License
 

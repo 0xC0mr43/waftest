@@ -22,6 +22,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]
+impersonate = ["curl_cffi>=0.7"]
 
 [project.scripts]
 waftest = "waftest.cli:cli"

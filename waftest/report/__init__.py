@@ -570,7 +570,8 @@ def write_score_json(run: ScoreRun, path: str, meta: dict) -> None:
 
 
 def _scan_result_to_dict(meta: dict, *, fingerprint=None, calibration=None,
-                         score=None, bypass: BypassRun = None, legit: LegitRun = None) -> dict:
+                         score=None, bypass: BypassRun = None, legit: LegitRun = None,
+                         desync: DesyncRun = None) -> dict:
     data: Dict[str, object] = {"meta": meta}
     if fingerprint is not None:
         data["fingerprint"] = {
@@ -609,17 +610,20 @@ def _scan_result_to_dict(meta: dict, *, fingerprint=None, calibration=None,
         }
     if legit is not None:
         data["legit"] = legit_to_dict(legit)
+    if desync is not None:
+        data["desync"] = desync_to_dict(desync)
     return data
 
 
 def write_scan_json(path: str, meta: dict, *, fingerprint=None, calibration=None,
-                    score=None, bypass: BypassRun = None, legit: LegitRun = None) -> None:
+                    score=None, bypass: BypassRun = None, legit: LegitRun = None,
+                    desync: DesyncRun = None) -> None:
     data = {
         "tool": "waftest",
         "report": "scan",
         "generated": datetime.utcnow().isoformat() + "Z",
         **_scan_result_to_dict(meta, fingerprint=fingerprint, calibration=calibration,
-                               score=score, bypass=bypass, legit=legit),
+                               score=score, bypass=bypass, legit=legit, desync=desync),
     }
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2)
@@ -627,8 +631,8 @@ def write_scan_json(path: str, meta: dict, *, fingerprint=None, calibration=None
 
 def write_multi_scan_json(path: str, results) -> None:
     """results: a list of (TargetSpec, {'fp':..., 'cal':..., 'score_run':...,
-    'bypass_run':..., 'legit_run':...}) pairs, as produced by `scan
-    --targets-file`. Writes one combined report keyed by target name."""
+    'bypass_run':..., 'legit_run':..., 'desync_run':...}) pairs, as produced
+    by `scan --targets-file`. Writes one combined report keyed by target name."""
     targets_out = {}
     for spec, res in results:
         meta = {"target": spec.target, "headers": spec.headers}
@@ -636,7 +640,7 @@ def write_multi_scan_json(path: str, results) -> None:
             "target": spec.target,
             **_scan_result_to_dict(meta, fingerprint=res["fp"], calibration=res["cal"],
                                    score=res["score_run"], bypass=res["bypass_run"],
-                                   legit=res["legit_run"]),
+                                   legit=res["legit_run"], desync=res.get("desync_run")),
         }
     data = {
         "tool": "waftest",
@@ -651,7 +655,7 @@ def write_multi_scan_json(path: str, results) -> None:
 
 def write_scan_html(path: str, meta: dict, *, fingerprint=None, calibration=None,
                     score: ScoreRun = None, bypass: BypassRun = None,
-                    legit: LegitRun = None) -> None:
+                    legit: LegitRun = None, desync: DesyncRun = None) -> None:
     target = meta.get("target", "")
     sections = []
 
@@ -670,6 +674,12 @@ def write_scan_html(path: str, meta: dict, *, fingerprint=None, calibration=None
     if legit is not None:
         exec_bits.append(f"Legitimate-traffic check: <b>{legit.legit_pass_rate}%</b> of "
                           f"{legit.total_requests} real request(s) passed.")
+    if desync is not None:
+        nsusp = len(desync.suspicious_findings)
+        exec_bits.append(
+            f"Desync timing probe: <b style='color:{'#b00020' if nsusp else '#1a7a1a'}'>"
+            f"{nsusp} suspicious finding(s)</b> (detection-only)."
+        )
     if exec_bits:
         sections.append("<h2>Executive summary</h2><p>" + " ".join(exec_bits) + "</p>")
 
@@ -769,6 +779,25 @@ def write_scan_html(path: str, meta: dict, *, fingerprint=None, calibration=None
             "<table><tr><th>Name</th><th>Method</th><th>URL</th><th>Status</th></tr>{rows}</table>".format(
                 n=legit.total_requests, rate=legit.legit_pass_rate,
                 rows="".join(lrows) or "<tr><td colspan=4>None — every real request passed.</td></tr>"))
+
+    if desync is not None:
+        drows = []
+        for r in desync.results:
+            susp = r.suspicious(desync.baseline_ms, desync.read_timeout_s)
+            drows.append(
+                "<tr class='{cls}'><td>{name}</td><td>{tech}</td><td>{ms}</td>"
+                "<td>{verdict}</td></tr>".format(
+                    cls="crit" if susp else "",
+                    name=_html.escape(r.name), tech=_html.escape(r.technique),
+                    ms=r.elapsed_ms,
+                    verdict=("SUSPICIOUS" if susp else (_html.escape(r.error) if r.error else "ok"))))
+        sections.append(
+            "<h2>HTTP/1.1 desync timing probe ({n} suspicious)</h2>"
+            "<p class='meta'>Detection-only. A suspicious result means escalate to a formal, "
+            "scoped penetration-test engagement, not exploit further with this tool.</p>"
+            "<table><tr><th>Probe</th><th>Technique</th><th>Elapsed (ms)</th>"
+            "<th>Verdict</th></tr>{rows}</table>".format(
+                n=len(desync.suspicious_findings), rows="".join(drows)))
 
     doc = _SCAN_TMPL.format(
         target=_html.escape(target),

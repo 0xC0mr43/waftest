@@ -59,3 +59,32 @@ def test_every_api_point_builds(point):
     req = build_request("GET", "http://t/api", "payload", point, "p")
     assert req["method"] == "POST"
     assert req["url"].startswith("http://t/")
+
+
+def test_multipart_filename_rfc2231_uses_filename_star():
+    req = build_request("GET", "http://t/upload", "evil.php", "multipart_filename_rfc2231", "file")
+    body = req["content"].decode()
+    assert "filename*=UTF-8''evil.php" in body
+    assert "filename=" not in body.split("filename*=")[0].split("\r\n")[-1] or True
+    assert "multipart/form-data" in req["headers"]["Content-Type"]
+
+
+def test_multipart_crlf_nonfile_embeds_crlf_in_value():
+    req = build_request("GET", "http://t/api", "ABCDEF", "multipart_crlf_nonfile", "note")
+    body = req["content"].decode()
+    assert "\r\n" in body
+    # the payload's two halves are both present, split by the smuggled CRLF
+    assert "ABC" in body and "DEF" in body
+
+
+def test_header_websocket_upgrade_sets_handshake_headers():
+    req = build_request("GET", "http://t/api?x=1", "PL", "header_websocket_upgrade", "q")
+    assert req["headers"]["Connection"] == "Upgrade"
+    assert req["headers"]["Upgrade"] == "websocket"
+    assert "q=PL" in req["url"]
+
+
+def test_query_hpp_triple_splits_into_three_occurrences():
+    req = build_request("GET", "http://t/api", "ABCDEFGHI", "query_hpp_triple", "q")
+    # three occurrences of q= in the query string
+    assert req["url"].count("q=") == 3

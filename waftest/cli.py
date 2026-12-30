@@ -644,6 +644,108 @@ _DESYNC_WARNING = (
 )
 
 
+_ORIGIN_CHECK_WARNING = (
+    "[bold red]This check has a different trust model than every other command in waftest.[/]\n\n"
+    "It queries crt.sh (a third-party certificate-transparency log) for hostnames that\n"
+    "might reveal the real origin server, and/or tests IPs you supply yourself, then\n"
+    "connects DIRECTLY to each candidate IP with your target's real Host header.\n\n"
+    "[bold]This is NOT a request to --target[/] — this tool has never before sent a byte\n"
+    "to anything but the one target you explicitly authorized. A candidate IP may belong\n"
+    "to someone else entirely if the guess is wrong (a stale DNS record, an unrelated\n"
+    "server that happens to resemble the real site, etc.) — you are responsible for\n"
+    "confirming you're authorized to probe whatever IP you supply with --candidate-ip,\n"
+    "and for treating any auto-discovered candidate as a LEAD to verify, not a target to\n"
+    "act on.\n\n"
+    "A positive (likely-origin) result is actionable infrastructure intelligence about\n"
+    "the target's CDN/WAF setup: if the real server is reachable directly, the WAF can be\n"
+    "bypassed entirely with no payload needed. This command only reports resemblance — it\n"
+    "never attempts to exploit or bypass anything through a candidate."
+)
+
+
+@cli.command("origin-check", help="Check whether the real origin server behind --target is "
+                                  "ALSO directly reachable, bypassing its CDN/WAF entirely. "
+                                  "Requires an extra, explicit risk acknowledgement beyond --authorize.")
+@click.option("--target", required=True, help="Full URL, e.g. https://app.example.com/")
+@click.option("--candidate-ip", "candidate_ips", multiple=True,
+              help="An IP (optionally IP:port, e.g. 203.0.113.5:8443) you already suspect is "
+                   "the origin (from your own OSINT — SecurityTrails/Shodan/Censys/DNS "
+                   "history/etc). Repeatable.")
+@click.option("--discover/--no-discover", default=True,
+              help="Also auto-discover candidates via crt.sh + a small common-subdomain "
+                   "wordlist (default: on). Disable to test ONLY your own --candidate-ip values.")
+@click.option("--insecure", is_flag=True, help="Skip TLS verification when fetching --target itself.")
+@click.option("--json", "json_out", default=None)
+@click.option("--html", "html_out", default=None)
+@click.option("--authorize", is_flag=True, help="Acknowledge you are authorized to test this target.")
+@click.option("--i-understand-origin-check-risk", "origin_ack", is_flag=True,
+              help="Required to skip the extra confirmation prompt: acknowledge this probes "
+                   "third-party infrastructure (crt.sh) and connects directly to candidate "
+                   "IPs that may not be the target owner's, and that you are responsible for "
+                   "your authorization to do so.")
+def origin_check_cmd(target, candidate_ips, discover, insecure, json_out, html_out,
+                     authorize, origin_ack):
+    from .origin_check import run_origin_check
+    from . import report as report_mod
+
+    _require_authorization(target, authorize)
+
+    console.print(Panel.fit(_ORIGIN_CHECK_WARNING, title="[bold yellow]Origin-IP check — read this[/]",
+                            border_style="red"))
+    if not origin_ack:
+        if not click.confirm(
+            "I understand this queries third-party infrastructure and connects directly to "
+            "candidate IPs that may not belong to the target's owner, and that I'm responsible "
+            "for my authorization to probe them. Continue?",
+            default=False,
+        ):
+            console.print("[red]Aborted.[/]")
+            sys.exit(2)
+
+    with console.status("[cyan]Checking for an exposed origin (crt.sh + direct verification)…[/]"):
+        run = run_origin_check(target, candidate_ips=list(candidate_ips),
+                               discover=discover, verify_tls=not insecure)
+
+    _print_origin_check(run)
+
+    meta = {"target": target, "discover": discover, "version": __version__}
+    if json_out:
+        report_mod.write_origin_check_json(run, json_out, meta)
+        console.print(f"[green]JSON report:[/] {json_out}")
+    if html_out:
+        report_mod.write_origin_check_html(run, html_out, meta)
+        console.print(f"[green]HTML report:[/] {html_out}")
+
+
+def _print_origin_check(run) -> None:
+    if run.baseline_error:
+        console.print(f"[red]Could not fetch the real target itself: {run.baseline_error}[/]")
+        return
+    if not run.candidates:
+        console.print("[yellow]No candidate IPs found or supplied — nothing to check.[/] "
+                      "Try --candidate-ip with your own OSINT results.")
+        return
+    t = Table(title="Origin-IP exposure check")
+    t.add_column("source"); t.add_column("ip"); t.add_column("status", justify="right")
+    t.add_column("page sim.", justify="right"); t.add_column("header sim.", justify="right")
+    t.add_column("score", justify="right"); t.add_column("verdict")
+    for c in run.candidates:
+        verdict = "[bold red]LIKELY ORIGIN[/]" if c.likely_origin else \
+            (f"[dim]error: {c.error}[/]" if c.error else "[green]no match[/]")
+        t.add_row(c.source, c.ip, str(c.status) if c.status is not None else "-",
+                  str(c.page_similarity), str(c.header_similarity), str(c.score), verdict)
+    console.print(t)
+    if run.likely_origins:
+        console.print(f"[bold red]{len(run.likely_origins)} candidate(s) closely resemble the "
+                      f"real target.[/] If reachable, the CDN/WAF in front of {run.hostname} can "
+                      f"be bypassed entirely by connecting to that IP directly. [bold]Treat this "
+                      f"as infrastructure intelligence — escalate to the target owner, don't "
+                      f"explore further with this tool.[/]")
+    else:
+        console.print("[green]No candidate closely resembled the real target.[/] (This does not "
+                      "rule out an exposed origin — only HTTP-only candidates among those tried.)")
+
+
 @cli.command("desync", help="Detection-only HTTP/1.1 desync (request-smuggling) timing probe. "
                             "Requires an extra, explicit risk acknowledgement beyond --authorize.")
 @click.option("--target", required=True, help="Full URL, e.g. https://app.example.com/")

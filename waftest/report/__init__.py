@@ -11,6 +11,7 @@ from ..bypass import BypassRun, Finding
 from ..desync import DesyncRun
 from ..http_engine import build_request
 from ..legit import LegitRun
+from ..origin_check import OriginCheckRun
 from ..score import ScoreRun
 
 
@@ -555,6 +556,107 @@ engagement rather than exploring further with this tool.</p>
 <p class="meta">Detection-only: no canary/second-request was sent on any probe
 connection, and no request was left incomplete on a connection this tool did not
 immediately close itself.</p></body></html>"""
+
+
+def origin_check_to_dict(run: OriginCheckRun) -> dict:
+    return {
+        "target": run.target, "hostname": run.hostname,
+        "baseline_error": run.baseline_error,
+        "note": "Detection-only: every candidate IP was asked for the same path with the "
+                "real Host header and ONLY compared to the real target's own response. "
+                "HTTP-only in this version -- see waftest/origin_check.py's docstring.",
+        "candidates": [
+            {
+                "source": c.source, "ip": c.ip, "status": c.status,
+                "page_similarity": c.page_similarity, "header_similarity": c.header_similarity,
+                "score": c.score, "likely_origin": c.likely_origin, "error": c.error,
+                "body_snippet": c.body_snippet,
+            }
+            for c in run.candidates
+        ],
+        "likely_origin_count": len(run.likely_origins),
+    }
+
+
+def write_origin_check_json(run: OriginCheckRun, path: str, meta: dict) -> None:
+    data = {
+        "tool": "waftest", "report": "origin-check",
+        "generated": datetime.utcnow().isoformat() + "Z",
+        "meta": meta, "origin_check": origin_check_to_dict(run),
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+
+
+def write_origin_check_html(run: OriginCheckRun, path: str, meta: dict) -> None:
+    generated = datetime.utcnow().isoformat() + "Z"
+    if run.baseline_error:
+        # The real --target itself couldn't be fetched -- the check never
+        # ran at all. Must be surfaced here too (not just in the JSON/
+        # console paths), or a user who only opens the HTML report sees an
+        # empty "0 candidates found" table and wrongly reads that as "ran
+        # clean" instead of "didn't run".
+        doc = _ORIGIN_CHECK_ERROR_TMPL.format(
+            target=_html.escape(run.target), generated=generated,
+            error=_html.escape(run.baseline_error),
+        )
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(doc)
+        return
+
+    rows = []
+    for c in run.candidates:
+        rows.append(
+            "<tr class='{cls}'><td>{src}</td><td>{ip}</td><td>{status}</td>"
+            "<td>{page}</td><td>{hdr}</td><td>{score}</td><td>{verdict}</td></tr>".format(
+                cls="susp" if c.likely_origin else ("err" if c.error else "ok"),
+                src=_html.escape(c.source), ip=_html.escape(c.ip),
+                status=c.status if c.status is not None else "-",
+                page=c.page_similarity, hdr=c.header_similarity, score=c.score,
+                verdict=("LIKELY ORIGIN" if c.likely_origin else (_html.escape(c.error) if c.error else "no match")),
+            )
+        )
+    doc = _ORIGIN_CHECK_TMPL.format(
+        target=_html.escape(run.target), hostname=_html.escape(run.hostname),
+        generated=generated,
+        nlikely=len(run.likely_origins), rows="".join(rows),
+    )
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(doc)
+
+
+_ORIGIN_CHECK_ERROR_TMPL = """<!doctype html><html><head><meta charset="utf-8">
+<title>waftest origin-check report — {target}</title><style>
+body{{font:14px/1.5 system-ui,Segoe UI,Arial;margin:2rem;color:#111;background:#fafafa}}
+h1{{font-size:1.4rem}} .meta{{color:#555}} .warn{{color:#b00020;font-weight:700}}
+</style></head><body>
+<h1>waftest — origin-IP exposure check</h1>
+<p class="meta">Target: <b>{target}</b> &middot; Generated: {generated}</p>
+<p class="warn">The check did NOT run: the real target itself could not be fetched.</p>
+<p class="meta">Error: {error}</p>
+</body></html>"""
+
+
+_ORIGIN_CHECK_TMPL = """<!doctype html><html><head><meta charset="utf-8">
+<title>waftest origin-check report — {target}</title><style>
+body{{font:14px/1.5 system-ui,Segoe UI,Arial;margin:2rem;color:#111;background:#fafafa}}
+h1{{font-size:1.4rem}} table{{border-collapse:collapse;width:100%;margin:1rem 0;background:#fff}}
+th,td{{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}
+th{{background:#f0f0f0}} tr.susp{{background:#fde8e8}} tr.susp td:last-child{{color:#b00020;font-weight:700}}
+tr.err{{background:#f5f5f5;color:#888}} .meta{{color:#555}} .warn{{color:#b00020;font-weight:700}}
+</style></head><body>
+<h1>waftest — origin-IP exposure check</h1>
+<p class="meta">Target: <b>{target}</b> ({hostname}) &middot; Generated: {generated}</p>
+<p class="warn">{nlikely} candidate IP(s) closely resemble the real target's own response.
+A likely-origin match means that server may be reachable directly, bypassing whatever
+CDN/WAF fronts {target} entirely -- no payload mutation needed. Treat this as actionable
+infrastructure intelligence: escalate to the target owner/a formal engagement, don't
+explore further with this tool.</p>
+<table><tr><th>Source</th><th>IP</th><th>Status</th><th>Page sim.</th><th>Header sim.</th>
+<th>Score</th><th>Verdict</th></tr>{rows}</table>
+<p class="meta">HTTP-only verification in this version; an origin reachable only over
+HTTPS is not detected. Passive discovery (crt.sh + a small wordlist) queries a
+third-party certificate-transparency log, not the target itself.</p></body></html>"""
 
 
 def write_score_json(run: ScoreRun, path: str, meta: dict) -> None:

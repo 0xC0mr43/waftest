@@ -92,3 +92,70 @@ def test_query_hpp_triple_splits_into_three_occurrences():
     req = build_request("GET", "http://t/api", "ABCDEFGHI", "query_hpp_triple", "q")
     # three occurrences of q= in the query string
     assert req["url"].count("q=") == 3
+
+
+def test_body_chunked_sends_transfer_encoding_and_omits_content_length():
+    import httpx
+    from waftest.http_engine import _ChunkedBody
+
+    req = build_request("GET", "http://t/api", "<script>alert(1)</script>", "body_chunked", "q")
+    assert isinstance(req["content"], _ChunkedBody)
+    sent = httpx.Request(**req)
+    assert sent.headers["transfer-encoding"] == "chunked"
+    assert "content-length" not in sent.headers
+
+
+def test_chunked_body_is_safely_re_iterable_for_engine_retries():
+    """Engine.send() reuses the same req dict across retry attempts -- a
+    plain generator would be exhausted after the first send and silently
+    ship an empty body on retry."""
+    from waftest.http_engine import _ChunkedBody
+
+    body = _ChunkedBody(b"hello")
+    assert b"".join(iter(body)) == b"hello"
+    assert b"".join(iter(body)) == b"hello"  # second iteration, same result
+
+
+def test_multipart_boundary_trailing_pads_declared_value_only():
+    req = build_request("GET", "http://t/upload", "PL", "multipart_boundary_trailing", "f")
+    assert req["headers"]["Content-Type"].endswith(' "')  # trailing space INSIDE the closing quote
+    body = req["content"].decode()
+    assert "--waftestBoundaryTrailing\r\n" in body  # body delimiter has NO trailing space
+
+
+def test_multipart_lf_only_uses_bare_lf():
+    req = build_request("GET", "http://t/upload", "PL", "multipart_lf_only", "f")
+    body = req["content"].decode()
+    assert "\r\n" not in body
+    assert "\n" in body
+
+
+def test_multipart_content_disposition_dup_has_two_headers_different_names():
+    req = build_request("GET", "http://t/upload", "PL", "multipart_content_disposition_dup", "f")
+    body = req["content"].decode()
+    assert body.count("Content-Disposition:") == 2
+    assert 'name="f_decoy"' in body
+    assert 'name="f"' in body
+
+
+def test_json_unicode_escape_key_escapes_every_character():
+    req = build_request("GET", "http://t/api", "ab", "json_unicode_escape_key", "q")
+    body = req["content"].decode()
+    # 'a' and 'b' are plain ASCII -- a literal key would show them as-is;
+    # here even plain ASCII letters must be \u-escaped
+    assert "ab" not in body
+    assert "\\u0061\\u0062" in body
+    import json as _json
+    parsed = _json.loads(body)
+    assert parsed == {"ab": "x"}  # a compliant parser decodes it back correctly
+
+
+def test_json_unicode_escape_key_handles_astral_characters():
+    """A payload containing a character outside the BMP must be encoded as
+    a proper UTF-16 surrogate pair, same as the JSON spec requires -- a
+    naive single \\uXXXX per character would mis-encode it."""
+    req = build_request("GET", "http://t/api", "\U0001F600", "json_unicode_escape_key", "q")  # 😀
+    body = req["content"].decode()
+    import json as _json
+    parsed = _json.loads(body)
+    assert "\U0001F600" in parsed

@@ -60,6 +60,12 @@ INJECTION_POINTS = [
     "multipart_crlf_nonfile",      # CVE-2026-52747: CRLF in a non-file multipart field value
     "header_websocket_upgrade",    # WebSocket-passthrough bypass (caddy-waf maintainer issue, Dec 2026)
     "query_hpp_triple",            # HPP, more aggressive 3-way split (Ethiack 2026 mechanism)
+    # --- Thirteenth-pass /deep-research findings (2026-12-30) ---
+    "body_chunked",                   # CVE-2026-129869 (SamWaf): chunked Transfer-Encoding skips body inspection
+    "multipart_boundary_trailing",    # WAFFLED-inspired: boundary parameter with trailing garbage/whitespace
+    "multipart_lf_only",              # WAFFLED-inspired: bare LF (no CR) as the multipart line terminator
+    "multipart_content_disposition_dup",  # WAFFLED-inspired: two Content-Disposition headers on one part
+    "json_unicode_escape_key",        # WAFFLED-inspired: JSON object key written as \\uXXXX escapes
 ]
 
 # Injection points that represent API traffic (used by --api convenience flag).
@@ -69,7 +75,9 @@ API_POINTS = ["body_json", "json_nested", "json_array", "json_key",
               "header_dup_content_type", "content_type_variant",
               "multipart_boundary_rfc2231", "body_quoted_printable",
               "body_charset_utf7_urlencoded",
-              "multipart_filename_rfc2231", "multipart_crlf_nonfile"]
+              "multipart_filename_rfc2231", "multipart_crlf_nonfile",
+              "body_chunked", "multipart_boundary_trailing", "multipart_lf_only",
+              "multipart_content_disposition_dup", "json_unicode_escape_key"]
 
 
 @dataclass
@@ -81,6 +89,24 @@ class ResponseRecord:
     reset: bool = False          # connection reset / refused
     error: Optional[str] = None  # transport error description
     headers: Dict[str, str] = field(default_factory=dict)
+
+
+class _ChunkedBody:
+    """A reusable (re-iterable) body for httpx: passing an *iterable* as
+    ``content=`` makes httpx send a real `Transfer-Encoding: chunked` body
+    and OMIT `Content-Length` entirely (verified against httpx directly —
+    unlike passing raw bytes, which always gets an auto-computed
+    Content-Length even alongside a manually-set Transfer-Encoding header).
+    A plain generator would be exhausted after one send and silently send
+    an empty body on Engine's retry path; implementing `__iter__` as a
+    method (not consuming `self`) means each `iter(content)` call — once
+    per send attempt — gets a fresh, complete iterator instead."""
+
+    def __init__(self, data: bytes):
+        self._data = data
+
+    def __iter__(self):
+        yield self._data
 
 
 def _force_utf7(s: str, chars: str = "<>\"'&;") -> str:
@@ -427,6 +453,115 @@ def build_request(
         inject = urlencode([(param, frag) for frag in fragments])
         new_q = f"{q}&{inject}" if q else inject
         url = urlunsplit((parts.scheme, parts.netloc, parts.path, new_q, parts.fragment))
+    elif point == "body_chunked":
+        # CVE-2026-129869 (SamWaf, CWE-807, CVSS 6.9): WafEngine.ServeHTTP
+        # unconditionally skips inspecting a request body that uses chunked
+        # Transfer-Encoding (or is >=2048 bytes), letting it reach the
+        # backend uninspected. Cross-vendor corroboration found in the same
+        # research pass: AWS WAF's documented body-inspection cutoff above
+        # 8 KiB, GCP Cloud Armor's historical fixed 8 KiB inspection cap,
+        # and Oracle Cloud WAF's explicit oversized-body allow/block policy
+        # choice — see docs/RESEARCH_AND_ROADMAP.md §20. Distinct from the
+        # existing `--oversize` transforms (which change body SIZE, sent
+        # with an ordinary Content-Length): this forces the TRANSFER-
+        # ENCODING mechanism itself, via `_ChunkedBody` — verified against
+        # httpx directly that passing an iterable as `content=` makes it
+        # send a real `Transfer-Encoding: chunked` body and OMIT
+        # Content-Length entirely, exactly the signal the disclosed bug
+        # skips inspection on.
+        method = "POST" if method == "GET" else method
+        content = _ChunkedBody(json.dumps({param: payload}).encode("utf-8"))
+        headers.setdefault("Content-Type", "application/json")
+    elif point == "multipart_boundary_trailing":
+        # ORIGINAL SYNTHESIS, inspired by (not a reproduction of) WAFFLED's
+        # (ACSAC 2025, arXiv:2503.10846) "boundary delimiter manipulation"
+        # category — the research pass that found this paper only named
+        # the technique CLASS, not its literal grammar rule, so this is
+        # this project's own interpretation, not a quoted test case from
+        # the paper — see docs/RESEARCH_AND_ROADMAP.md §20. RFC 2046 says a
+        # QUOTED boundary value, trailing whitespace included, IS the
+        # boundary string; declares it with trailing whitespace INSIDE the
+        # quotes ("realboundary "), while the body's actual `--realboundary`
+        # delimiter lines omit that whitespace. A parser that trims
+        # whitespace before comparing (common, lenient) still finds the
+        # parts; one that requires an exact match against the padded
+        # declared value does not, and may fail open.
+        method = "POST" if method == "GET" else method
+        boundary = "waftestBoundaryTrailing"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{param}"\r\n\r\n'
+            f"{payload}\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8", errors="backslashreplace")
+        content = body
+        headers["Content-Type"] = f'multipart/form-data; boundary="{boundary} "'
+    elif point == "multipart_lf_only":
+        # ORIGINAL SYNTHESIS, inspired by WAFFLED's "linefeed removal"
+        # category (same caveat as above — this is this project's own
+        # interpretation of the named class, not the paper's literal test
+        # case). RFC 2046 multipart line endings are CRLF; this builds the
+        # body using bare LF instead. A parser strict about CRLF can fail
+        # to locate the part boundaries/headers at all with only LF
+        # present (and may then fail open, letting the body through
+        # un-inspected), while several lenient multipart parsers (notably
+        # Python's own `email`/`cgi` modules, and some Go/Node libraries)
+        # accept bare LF as a line terminator.
+        method = "POST" if method == "GET" else method
+        boundary = "waftestBoundaryLFOnly"
+        body = (
+            f"--{boundary}\n"
+            f'Content-Disposition: form-data; name="{param}"\n\n'
+            f"{payload}\n"
+            f"--{boundary}--\n"
+        ).encode("utf-8", errors="backslashreplace")
+        content = body
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+    elif point == "multipart_content_disposition_dup":
+        # ORIGINAL SYNTHESIS, inspired by WAFFLED's "Content-Disposition
+        # disruption" category (same caveat as above). TWO
+        # Content-Disposition headers on the SAME part, with different
+        # `name=` values — a parser that honors the FIRST occurrence binds
+        # one field name, one that honors the LAST binds another; if the
+        # WAF and the backend disagree about which wins, the WAF may
+        # inspect/allow based on a different field name than the one the
+        # backend actually assigns the payload to.
+        method = "POST" if method == "GET" else method
+        boundary = "waftestBoundaryDupCD"
+        decoy_name = f"{param}_decoy"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{decoy_name}"\r\n'
+            f'Content-Disposition: form-data; name="{param}"\r\n\r\n'
+            f"{payload}\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8", errors="backslashreplace")
+        content = body
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+    elif point == "json_unicode_escape_key":
+        # ORIGINAL SYNTHESIS, inspired by WAFFLED's JSON-parsing-
+        # discrepancy category (same caveat as above). The field name
+        # PAYLOAD rides in as a JSON object key written ENTIRELY as
+        # `\uXXXX` escapes — not just the non-ASCII characters
+        # `json.dumps` would normally escape, every character — rather
+        # than literal text. A WAF's lightweight/regex-based JSON
+        # key-name scanner may never fully unescape `\u` sequences in a
+        # KEY position and so never recognizes the key as the sensitive
+        # field name it's inspecting for, while any RFC 8259-compliant
+        # backend JSON parser (the norm) decodes `\u` escapes in keys
+        # identically to values.
+        method = "POST" if method == "GET" else method
+        esc_parts = []
+        for ch in payload:
+            cp = ord(ch)
+            if cp > 0xFFFF:  # encode as a UTF-16 surrogate pair, same as JSON requires
+                cp -= 0x10000
+                esc_parts.append(f"\\u{0xD800 + (cp >> 10):04x}\\u{0xDC00 + (cp & 0x3FF):04x}")
+            else:
+                esc_parts.append(f"\\u{cp:04x}")
+        esc_key = "".join(esc_parts)
+        content = ('{"%s": "x"}' % esc_key).encode("utf-8")
+        headers.setdefault("Content-Type", "application/json")
     else:
         raise ValueError(f"unknown injection point: {point!r}")
 

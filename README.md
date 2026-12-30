@@ -25,13 +25,14 @@ copy-pasteable `curl` to reproduce it, so your team can fix the rule.
 | Auto-learns target's block signature | ✅ | manual | — | ❌ | ❌ |
 | Efficacy scoring (grade A–F) | ✅ | ✅ | ❌ | ❌ | ❌ |
 | **Mutation-chain bypass discovery** | ✅ | ❌ | ❌ | partial | SQLi-only |
-| Many injection points | ✅ (32, incl. API) | ✅ | — | few | query/body |
+| Many injection points | ✅ (37, incl. API) | ✅ | — | few | query/body |
 | API testing (JSON/XML/SOAP/GraphQL/multipart) | ✅ | partial | ❌ | ❌ | ❌ |
 | Per-finding curl repro | ✅ | ❌ | — | ❌ | ❌ |
 | JSON / HTML report | ✅ | ✅ | ❌ | ❌ | ❌ |
 | CI gating (`--fail-on-bypass`) | ✅ | partial | ❌ | ❌ | ❌ |
 | **Replays YOUR real traffic for false positives** | ✅ (`legit`, + Postman/HAR import) | ❌ (synthetic only) | ❌ | ❌ | ❌ |
 | HTTP/1.1 desync / request-smuggling detection | ✅ (`desync`, timing-only) | ❌ | ❌ | ❌ | ❌ |
+| Origin-IP exposure check (CDN/WAF bypass by architecture) | ✅ (`origin-check`) | ❌ | ❌ | ❌ | ❌ |
 
 ## Install
 
@@ -427,6 +428,38 @@ together), folded into the one combined JSON/HTML report:
 waftest scan --target https://app.example.com/ --authorize \
     --desync --i-understand-the-desync-risk --html scan.html --json scan.json
 ```
+
+## Checking for an exposed origin server (`origin-check`)
+
+⚠️ **This command also has a different trust model than the rest of
+waftest.** Every other command only ever sends requests to the one
+`--target` you authorized. `origin-check` is the exception: it queries
+crt.sh (a third-party certificate-transparency log) for hostnames that
+might reveal the real origin, and connects DIRECTLY to each candidate IP
+— which may not belong to the target's owner if the guess is wrong. It's
+gated behind its own extra consent flag, same pattern as `desync`.
+
+For any CDN-fronted WAF, if the real origin server is also reachable
+directly, an attacker can just connect to that IP and skip the WAF
+entirely — no payload mutation needed. Research cited in
+[`docs/RESEARCH_AND_ROADMAP.md`](docs/RESEARCH_AND_ROADMAP.md) §6.2/§20.3
+found this common (one widely-cited analysis: ~60-70% of studied domains
+leaked their origin IP).
+
+```bash
+# Auto-discover candidates (crt.sh + a small subdomain wordlist) and verify each
+waftest origin-check --target https://app.example.com/ --authorize \
+    --i-understand-origin-check-risk --html origin.html --json origin.json
+
+# Or test only your own OSINT results (SecurityTrails/Shodan/Censys/etc.)
+waftest origin-check --target https://app.example.com/ --candidate-ip 203.0.113.5 \
+    --no-discover --authorize --i-understand-origin-check-risk
+```
+
+A "likely origin" result means that IP's response closely resembles the
+real target's (page-content + header similarity). **v1 is HTTP-only** — an
+origin reachable only over HTTPS isn't detected by this version, documented
+in the module's own docstring, not a silent gap.
 
 ## TLS/JA3-JA4 fingerprint impersonation (`--impersonate`)
 
@@ -866,6 +899,29 @@ rollback plan per AWS Well-Architected OPS06-BP01):
       either (§18, "explicitly refuted/unconfirmed"); deliberately left
       unimplemented pending firmer evidence, per the project's standing
       "ground every technique in a disclosed CVE/paper/advisory" rule.
+- [x] **`body_chunked` injection point** — CVE-2026-129869 (SamWaf): real
+      chunked `Transfer-Encoding` framing, omitting `Content-Length`
+      entirely, to trigger documented "skip inspection on chunked/oversized
+      body" WAF behavior — see §20.1.
+- [x] **Four WAFFLED-inspired multipart/JSON mutations**
+      (`multipart_boundary_trailing`, `multipart_lf_only`,
+      `multipart_content_disposition_dup`, `json_unicode_escape_key`) —
+      original synthesis from named research categories, explicitly
+      labeled as such (not literal reproductions) — see §20.2.
+- [x] **`origin-check` command** — origin-IP exposure check, previously
+      design-only (§6.2); now implemented with its own consent gate,
+      passive crt.sh discovery, user-supplied `--candidate-ip`, and
+      page/header-similarity scoring — see §20.3.
+- [ ] 0.CL / Expect-header desync (CVE-2025-32094) — investigated and
+      explicitly NOT implemented: a first attempt's timing probe flagged
+      "suspicious" against an ordinary non-vulnerable single server too
+      (withholding a promised body hangs ANY honest server, not just a
+      desync-vulnerable front-end/backend split — verified empirically
+      against `examples/mock_waf_server.py`), and the only known safe
+      detection methods need either a canary/second-request technique
+      (`desync.py` already refuses this on safety grounds) or a
+      stack-specific early-response gadget with no known generic variant
+      for Apache per the source research itself — see §20.4.
 
 ## License
 

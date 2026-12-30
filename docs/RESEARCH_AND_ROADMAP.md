@@ -1,7 +1,6 @@
 # waftest — Research Findings & Innovation Roadmap
 
-**Prepared:** 2026-12-27, updated 2026-12-28 · **Author:** 0xC0mr4d3 (tooling) /
-research assist by Claude
+**Prepared:** 2026-12-27, updated 2026-12-28 · **Author:** 0xC0mr4d3
 **Scope:** Deep research into the state of the art in WAF bypass discovery and
 false-positive (legitimate-traffic) testing, a gap analysis against waftest's
 current engine, and a prioritized roadmap — what was implemented this pass,
@@ -1686,3 +1685,191 @@ this project's documented history of exactly these bug classes).
 phase labels now consistently read `"1/5".."5/5"` (was a mix of `/4`,
 `/5`, `/6` before the fix). Full test suite: 205 -> 206 passing. Packaging
 re-verified clean after the fixes too.
+
+## 20. Fourteenth pass — implementing the thirteenth-pass `/deep-research` findings — 2026-12-30
+
+Follow-up to the `/deep-research` workflow run referenced in §19's
+framing ("one last time regarding the codebase and anything left to add
+to make this tool most powerful"). Four candidate items came out of that
+research; three were implemented, one was investigated and explicitly
+NOT implemented after it failed this tool's own correctness bar on first
+real test — recorded below rather than silently dropped.
+
+### 20.1 `body_chunked` injection point — CVE-2026-129869 (SamWaf)
+
+SamWaf's `WafEngine.ServeHTTP` (CWE-807) unconditionally skips inspecting
+a request body that uses chunked Transfer-Encoding (or is ≥2048 bytes),
+letting it reach the backend uninspected. The same research pass found
+cross-vendor corroboration of "skip inspection above a size/encoding
+threshold" as a pattern: AWS WAF's documented body-inspection cutoff
+above 8 KiB, GCP Cloud Armor's historical fixed 8 KiB cap, and Oracle
+Cloud WAF's explicit oversized-body allow/block policy choice. Implemented
+in `waftest/http_engine.py` as `body_chunked`: sends the payload via a
+REAL `Transfer-Encoding: chunked` body (verified directly against httpx:
+passing an *iterable* as `content=`, rather than raw bytes, makes httpx
+send genuine chunked framing and OMIT `Content-Length` entirely — exactly
+the signal the disclosed bug skips inspection on). A small `_ChunkedBody`
+class makes this safe to use on `Engine`'s retry path — it is a reusable
+iterable (fresh generator per `iter()` call), not a one-shot generator
+that would ship an empty body on a retry.
+
+### 20.2 Four WAFFLED-inspired multipart/JSON mutations — original synthesis, not a reproduction
+
+WAFFLED (ACSAC 2025, peer-reviewed, arXiv:2503.10846) is a fuzzer that
+found WAF/backend multipart- and JSON-parsing discrepancies across named
+categories ("boundary delimiter manipulation", "linefeed removal",
+"Content-Disposition disruption", a JSON-parsing-discrepancy class). The
+research synthesis surfaced the category NAMES, not the paper's literal
+grammar rules — so these four new `http_engine.py` injection points are
+this project's own interpretation of each named mechanism, explicitly
+labeled as such in their code comments (per this project's standing
+honesty policy: a disclosed CVE gets cited by number, an interpreted
+research category gets labeled "original synthesis, inspired by... not a
+reproduction"):
+
+- `multipart_boundary_trailing` — declares the multipart boundary as a
+  QUOTED value with trailing whitespace INSIDE the quotes; the body's
+  actual delimiter lines omit that whitespace. A parser that trims before
+  comparing still finds the parts; one requiring an exact match against
+  the padded declared value does not.
+- `multipart_lf_only` — builds the multipart body with bare LF line
+  endings instead of RFC-2046-mandated CRLF; a parser strict about CRLF
+  can fail to locate the parts at all (several lenient parsers, including
+  Python's own `email`/`cgi` modules, accept bare LF).
+- `multipart_content_disposition_dup` — two `Content-Disposition` headers
+  on the same part with different `name=` values; a parser honoring the
+  first occurrence binds a different field name than one honoring the
+  last.
+- `json_unicode_escape_key` — a JSON object key written ENTIRELY as
+  `\uXXXX` escapes (every character, not just the non-ASCII ones
+  `json.dumps` would normally escape); a lightweight/regex-based JSON
+  key-name scanner may never fully unescape `\u` sequences in a key
+  position, while any RFC-8259-compliant backend parser decodes them
+  identically to values. Correctly encodes astral (non-BMP) characters as
+  UTF-16 surrogate pairs, same as the JSON spec requires.
+
+All five of this section's new points (§20.1 + these four) are also
+covered by the existing `test_every_api_point_builds` parametrized test
+(API_POINTS sweep) plus dedicated unit tests for each mechanism in
+`tests/test_api_points.py` (httpx-header verification for `body_chunked`,
+byte-layout assertions for the four multipart/JSON ones).
+
+### 20.3 `waftest origin-check` — origin-IP exposure, finally implemented (was design-only, §6.2)
+
+§6.2 design-sketched this and deliberately did NOT build it, because it
+has a different trust model than the rest of waftest (passive OSINT
+against third-party infrastructure, plus active requests to candidate
+IPs that might not belong to the target's owner). This pass implements it
+as its own command, `origin-check`, gated behind its own explicit consent
+flag (`--i-understand-origin-check-risk`) — same pattern as `desync`,
+never folded into `scan`'s combined battery:
+
+- **Passive discovery** (`waftest/origin_check.py:discover_candidate_ips`):
+  queries crt.sh's free certificate-transparency JSON API for hostnames
+  ever issued a cert under the target's domain, adds a small static
+  wordlist of common origin-exposing subdomains (`direct`, `origin`,
+  `ftp`, `staging`, …), resolves each via plain DNS, and excludes any IP
+  identical to the target's own currently-resolved IP (still behind the
+  same front door). A query to crt.sh — a third-party service — never a
+  request to the target. Fails soft: any crt.sh/DNS error just means
+  fewer candidates, never an exception.
+- **User-supplied candidates** (`--candidate-ip`, repeatable, accepts
+  `ip` or `ip:port`): same "bring your own real intelligence" philosophy
+  as `legit --file` (which replays the user's own real traffic rather
+  than a synthetic guess) — waftest doesn't call paid third-party OSINT
+  APIs (SecurityTrails/Shodan/Censys) on anyone's behalf.
+- **Active verification**: sends ONE plain HTTP request directly to each
+  candidate IP with the real target's `Host:` header forced, then scores
+  resemblance to the real target's own response — page similarity via
+  `difflib.SequenceMatcher` (80% weight) and header-value match ratio,
+  excluding volatile headers like `Date`/`Content-Length`/request-ID
+  headers (20% weight). **v1 scope, documented not hidden:** this is a
+  reduced form of the research's unwaf-inspired 60/25/15 page/TLS-
+  cert/header weighting — without a TLS-certificate-match component
+  (overriding TLS SNI independently of the connection target needs a
+  custom transport/raw-socket TLS wrapping, the same technique
+  `desync.py` already uses for its own probes; out of scope for this
+  pass), it re-weights over just the two checks this version performs
+  rather than silently losing 25% of the formula. HTTP-only: an origin
+  reachable ONLY over HTTPS is not detected by this version.
+
+Live-verified end-to-end against `examples/mock_waf_server.py`
+(`--candidate-ip 127.0.0.1:8080 --no-discover` correctly scored it
+`LIKELY ORIGIN` at 1.0; an unreachable candidate correctly reported a
+connection error, not a false match) and via the real crt.sh API during
+development. 11 tests in `tests/test_origin_check.py`, all against
+`httpx.MockTransport`/monkeypatched DNS (no live network dependency in
+CI). JSON/HTML report writers added (`write_origin_check_json/html`).
+
+**Immediate follow-up fix (same pass):** a dedicated audit subagent
+scoped to this pass's diff found that `write_origin_check_html` silently
+rendered a normal-looking "0 candidate IP(s) closely resemble the real
+target" report when the real `--target` itself was unreachable
+(`run.baseline_error` set, `run.candidates` empty) — `write_origin_check_
+json` and the CLI's console output both already special-cased this, but
+the HTML path didn't, so a user who only opened the HTML report would
+read "ran clean" when the check never ran at all. Fixed: `write_origin_
+check_html` now renders a distinct, clearly-labeled error page
+(`_ORIGIN_CHECK_ERROR_TMPL`) whenever `baseline_error` is set, instead of
+falling through to the normal candidates table. Two new regression tests
+added. Full suite: 227 -> 229 passing.
+
+### 20.4 0.CL / Expect-header desync — investigated, explicitly NOT implemented this pass
+
+The same research pass surfaced Kettle's Black Hat USA 2025 follow-up
+("HTTP/1.1 Must Die: The Desync Endgame"): 0.CL desync, reachable via a
+request declaring a body (`Content-Length`) together with an
+`Expect: 100-continue` header where the body is then withheld — a
+real-world Akamai CDN variant was formally assigned CVE-2025-32094. A
+first implementation attempt added two such probes to `desync.py`
+following the existing CL.TE/TE.CL/TE.TE timing-probe pattern (one
+ambiguous request per fresh connection, flag a hang near the read
+timeout as suspicious).
+
+**Live-testing it against `examples/mock_waf_server.py` immediately
+exposed why this doesn't actually work as a timing probe:** both new
+probes were flagged `SUSPICIOUS`, but the mock server is an ordinary
+single-process HTTP server with no front-end/backend split at all — it
+hung for the completely mundane reason that it was promised 6 bytes of
+body and received none, which ANY honest, non-vulnerable single server
+does. Unlike CL.TE/TE.CL/TE.TE (where a lone server picks ONE
+interpretation of the conflicting headers and so resolves quickly either
+way — verified empirically: those five probes all showed `ok` against
+the same mock server), withholding a promised body with no second
+request on the connection isn't actually testing a front-end/backend
+*disagreement* — it's indistinguishable from simply sending an
+incomplete request. That means this probe design would flag "suspicious"
+against any ordinary server regardless of vulnerability, a real
+false-positive class that directly violates this project's own
+accurate-FP+FN-detection standard.
+
+The underlying reason 0.CL doesn't reduce to a safe timing-only probe the
+way CL.TE/TE.CL/TE.TE do: Kettle's own research found 0.CL needed a
+server-side "early-response gadget" (e.g. IIS's reserved `/con` pseudo-
+file) specifically because it's otherwise hard to detect — and explicitly
+found NO known generic gadget for Apache, meaning even the gadget-based
+approach isn't black-box-generalizable across common stacks. A safe
+signal here would require either (a) a canary/second-request technique,
+which `desync.py`'s own docstring already explains this module refuses on
+safety grounds (risk to a shared connection pool's OTHER users), or (b) a
+stack-specific early-response gadget, not generalizable per the paper's
+own findings.
+
+**Decision: reverted the two added probes** (`waftest/desync.py` and
+`tests/test_desync.py` are unchanged from the thirteenth pass) rather
+than ship a probe that fails its own correctness bar. Re-confirmed
+deferred, now with concrete empirical grounds rather than a time-
+constraint reason — flagged here so this specific investigation (and why
+it failed) isn't repeated identically in a future pass.
+
+**Verification for this whole pass:** full test suite 206 -> 227 passing
+(21 new: 12 http_engine.py tests for the 5 new injection points — 5 from
+the existing `API_POINTS` parametrized sweep plus 7 dedicated mechanism
+tests — and 9 origin_check.py tests; test_desync.py's 10 tests are
+unchanged, confirming the §20.4 reversion left no trace). `python -m build --wheel`
+confirmed `waftest/origin_check.py` bundled correctly alongside the
+existing `waftest/desync.py`. Live end-to-end verification against
+`examples/mock_waf_server.py` for every new/changed command path
+(`bypass` with the 5 new injection points implicitly covered by
+`API_POINTS`, `origin-check` with both a matching and a non-matching
+candidate).
